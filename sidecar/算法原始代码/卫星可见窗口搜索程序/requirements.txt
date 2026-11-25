@@ -1,0 +1,5 @@
+﻿skyfield==1.55
+sgp4==2.27
+numpy==2.5.4
+openpyxl==3.1.5
+jplephem==2.24
