@@ -1,0 +1,11 @@
+# 国内网络环境下的 crates.io 镜像（rsproxy）。
+# 仅影响依赖下载地址，Cargo.lock 里记录的仍是标准 crates.io 源；
+# 网络直连 crates.io 正常时可以删掉本文件。
+[source.crates-io]
+replace-with = "rsproxy-sparse"
+
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"
+
+[net]
+retry = 3
