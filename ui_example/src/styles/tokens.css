@@ -1,0 +1,60 @@
+/* 卫星观测窗口规划工具 — 设计变量（专业深色航天工具风） */
+:root {
+  /* 表面与线条：低饱和蓝灰，冷色中性 */
+  --bg: #090d11;
+  --panel: #0c1116;
+  --panel-2: #0f151b;
+  --raised: #141c24;
+  --raised-2: #18222b;
+  --line: #1e2832;
+  --line-strong: #2b3844;
+
+  /* 文字 */
+  --text: #dce4eb;
+  --text-2: #aab7c3;
+  --muted: #8694a1;
+  --faint: #7e8b98;
+
+  /* 主色：低饱和青蓝 */
+  --primary: #4fa3c0;
+  --primary-hi: #67b9d5;
+  --primary-dim: #16303a;
+  --primary-ink: #041419;
+
+  /* 语义色 */
+  --accent: #c8a45c;
+  --ok: #61aa84;
+  --warn: #c9a24f;
+  --danger: #c66f68;
+
+  /* 数据条 */
+  --bar-1: #4fa3c0;
+  --bar-2: #5b9b93;
+  --bar-3: #7a8fa4;
+  --bar-4: #c8a45c;
+  --bar-5: #8f7f9e;
+
+  /* 字体 */
+  --font-sans: "Inter", "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", "Cascadia Mono", Consolas, monospace;
+
+  /* 字号：密而清楚的三档 + 两个大字号 */
+  --fs-12: 12px;
+  --fs-13: 13px;
+  --fs-16: 16px;
+  --fs-18: 18px;
+
+  /* 间距 */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+
+  /* 形状：工具风，小圆角 */
+  --r-1: 3px;
+  --r-2: 5px;
+
+  --dur: 160ms;
+  --ease: cubic-bezier(.2, .8, .2, 1);
+}
