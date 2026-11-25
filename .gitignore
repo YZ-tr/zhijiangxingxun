@@ -1,0 +1,18 @@
+# 依赖与构建产物
+node_modules
+dist
+dist-ssr
+*.local
+.DS_Store
+src-tauri/target
+src-tauri/gen/schemas
+*.tsbuildinfo
+
+# 算法生成的中间数据（体积大，按算法重新计算即可，不入库）
+# 生成方式见 sidecar/README.md：search_all_stars.py --out windows_xxx.csv
+sidecar/**/windows_*.csv
+
+# 打包产物
+*.exe
+*.msi
+*.nsis
