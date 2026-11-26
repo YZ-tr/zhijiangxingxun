@@ -2,172 +2,222 @@
 
 Tauri v2 + React 19 + TypeScript + Vite + TailwindCSS v4 + Zustand 的桌面端工程。
 
-> **新同学先读 [第 9 节 · 团队协作](#9-团队协作新同学先读这节)** —— 环境准备、分支规则，以及怎么让 AI 助手把你的改动安全提交上来。
-
-- **第一阶段**：单窗口 Docking 布局骨架（顶栏 / 左栏 / 主视图 / 右栏 / 状态栏）+ Python Sidecar 管道。
-- **第二阶段**：海量窗口的分页架构（60 万条不进内存）+ 无限滚动列表 + Rust → 前端的进度事件链路。
-
-## 1. 技术栈
-
-| 层 | 选型 |
+| 阶段 | 内容 |
 | --- | --- |
-| 桌面容器 | Tauri v2（Rust 1.97 / WebView2） |
-| 前端 | React 19 + TypeScript 6 + Vite 8 |
-| 样式 | TailwindCSS v4（@theme 设计变量，深色专业工程风） |
-| 状态 | Zustand 5（单一全局 Store，只存分页切片） |
-| 大数据量 | @tanstack/react-virtual（虚拟滚动 + 触底加载）+ ECharts 6（占用热力 / 仰角曲线） |
-| 计算后端 | Rust 指令 + Tauri Event（第三阶段接 Python Sidecar 真实算法） |
+| 第一阶段 | 单窗口 Docking 布局（顶栏 / 左栏 / 主视图 / 右栏 / 状态栏） |
+| 第二阶段 | 60 万条量级的分页架构 + 虚拟滚动 + Rust → 前端进度事件 |
+| 第三阶段 | 接入真实 Python 算法：**TLE + 站址 → 可见窗口 → 均衡排程 → SQLite → Rust 只读分页** |
+| 第四阶段 | 任务中心（Launchpad）+ 任务配置持久化（app_data/tasks/*.json）+ 返回/重命名/计算中确认 |
+| 第五阶段 | CesiumJS 离线 3D 场景 + ECharts 资源甘特图 + 选中窗口的三方联动 |
 
-## 2. 目录
+> **新同学先读 [第 12 节 · 团队协作](#12-团队协作新同学先读这节)** —— 环境准备、分支规则，以及怎么让 AI 助手把你的改动安全提交上来。
+> 打包/发布相关的实现细节见 [docs/运行时打包说明.md](docs/运行时打包说明.md)。
 
-```
-src/
-├─ types/index.ts              # WindowData / WindowFilters / OccupancyCell / 任务与运行时模型
-├─ mocks/windowApi.ts          # mockFetchWindows（分页）+ mockFetchOccupancy（聚合），500 ms 延时
-├─ store/useStore.ts           # Zustand：windowsList / totalWindowsCount / isLoadingWindows / windowFilters
-├─ hooks/
-│  ├─ useWindowFeed.ts         # 分页驱动器：过滤重载、触底翻页、过期响应丢弃
-│  ├─ useCalcProgress.ts       # listen('calc-progress') -> Store
-│  └─ usePlannerBridge.ts      # 启动时探测 Tauri / Python 环境
-├─ components/
-│  ├─ TopBar.tsx               # 顶栏：开始规划 -> invoke('start_mock_calculation')
-│  ├─ LeftSidebar.tsx          # 数据源 + 高级约束入口
-│  ├─ ScenePane.tsx            # 3D 场景占位（按需单目标轨道）
-│  ├─ GanttPane.tsx            # 站 × 1 h 占用热力（只吃聚合结果）
-│  ├─ ResultsPanel.tsx         # 过滤栏 + 统计栏 + 表格 + 页脚
-│  ├─ ResultTable.tsx          # 虚拟滚动 + 触底加载
-│  ├─ WindowDetailDrawer.tsx   # 仰角曲线 / 得分构成
-│  ├─ ConstraintDrawer.tsx     # 高级约束
-│  ├─ LogPanel.tsx             # 日志 & 告警
-│  └─ StatusBar.tsx            # 计算中: current / total + 告警 + 日志开关
-├─ lib/backend.ts              # invoke / listen 封装 + 导出（浏览器直开时用本地模拟兜底）
-└─ styles/app.css              # 设计变量 + 组件层
-
-src-tauri/src/calc.rs          # start_mock_calculation / start_planning / cancel_planning / export_result
-src-tauri/src/sidecar.rs       # Python 解释器与 Sidecar 脚本定位
-sidecar/planner_worker.py      # Sidecar 协议实现（第三阶段接真实算法）
-```
-
-## 3. 分页架构（第二阶段核心）
-
-总数据量按 600,000 条设计，**前端永远只持有已加载的分页切片**：
-
-| Store 字段 | 含义 |
-| --- | --- |
-| windowsList | 已加载到内存的窗口，只用于追加渲染（初始 0，每页 +100） |
-| totalWindowsCount | 后端返回的总记录数（未过滤时 600,000） |
-| isLoadingWindows | 是否有下一页在途 |
-| windowFilters | 生效中的过滤条件（minScore / onlyScheduled），由数据源执行 |
-
-动作：appendWindows / setTotalCount / setFilters / resetWindows（另有 setLoadingWindows、setWindowError 两个内部辅助）。
-
-统计栏口径：
+## 1. 数据流（现在是真的在算）
 
 ```
-当前显示: windowsList.length 条 / 总计: totalWindowsCount 条
+轨道.txt (TLE)  ┐
+站址.txt        ├─▶ search_all_stars.py  (Skyfield 传播 + 仰角/黑夜/受照)
+优先级目标.txt  ┘        │  逐行 stdout 进度
+                        ▼
+                   windows.csv（可见窗口）
+                        │
+                        ▼
+                   均衡.py（optimize_schedule + improve_schedule）
+                        │  覆盖优先 + 余量刷分
+                        ▼
+                   schedule.csv（已排程观测）
+                        │
+                        ▼
+              main_engine.py 写入 results.db（SQLite + WAL）
+                        │  {"type":"done","db_path":...}
+                        ▼
+  Rust: start_real_calculation 逐行读 stdout → calc-progress/calc-done
+  Rust: get_windows_paginated  → SQLite LIMIT/OFFSET（每页 100）
+  前端: 虚拟滚动 + 触底加载，60 万条不进 IPC
 ```
 
-加载流程：
+## 2. 计算环境（已配好，无需手动找路径）
 
-1. 挂载或过滤条件变化 -> useWindowFeed 作废在途请求（自增 token）-> resetWindows() -> 拉第 0 页；
-2. 表格滚动到距底部 240 px 以内 -> onLoadMore -> 拉下一页（pageSize = 100）；
-3. 响应回来先比对 token，过期响应直接丢弃，避免快速切筛选时把旧页拼进新列表；
-4. windowsList.length >= totalWindowsCount 时停止翻页，页脚显示「已加载全部」。
+`pypi.org` 在本机被 DNS 拦截，所以用清华镜像装着：
 
-## 4. Mock 数据接口
-
-```ts
-mockFetchWindows(page: number, pageSize: number, filters: WindowFilters)
-  : Promise<{ data: WindowData[]; total: number }>   // 固定 500 ms 延时
-
-mockFetchOccupancy(stations: string[], horizonHours: number)
-  : Promise<OccupancyCell[]>                          // 站 × 1 h 聚合，同样 500 ms
+```
+D:\北航中法学习资料\伐谋杯\开运联合\final\final-codes\.venv
+  └─ Scripts\python.exe   Python 3.14.7
+     numpy 2.5.5 · skyfield 1.55 · sgp4 2.27 · jplephem 2.24 · certifi
 ```
 
-生成是确定性的（mulberry32 + 行号种子）：同一页、同一过滤条件永远返回同一批行；
-列表按得分降序分页，开始时间在 48 h 内散开，方便肉眼核对分页是否真的在往后翻。
-过滤条件会同时影响返回行与 total（例如 minScore = 80 时 total 降到 200,000），
-对应真实后端的 WHERE + COUNT(*)。
+Rust 端 **自动按绝对路径** 解析解释器（`src-tauri/src/sidecar.rs::engine_python`）：
 
-接真实后端时只替换这两个函数（改为 invoke('fetch_windows', ...)），Store 与组件不用动。
-甘特图同理：60 万条窗口不可能全部下发，它只吃服务端聚合后的「站 × 小时」占用。
+1. 环境变量 `PLANNER_PYTHON`（想换解释器只改这个）
+2. `<仓库>/final/final-codes/.venv/Scripts/python.exe`（已存在）
+3. `<app>/sidecar/
+├─ satellite_track.py             # 单星星下点轨迹（按需，Skyfield）.venv/Scripts/python.exe`（可选）
+4. 系统 `py -3 / python / python3`（缺依赖时引擎会明确报错）
 
-## 5. Tauri 通信
+判定标准是 `python -c "import numpy, skyfield"` 成功，失败会顺延到下一个候选。
+
+> **安装版（v0.1.0-beta.1 起）不走上面这套路径。** 安装包自带便携 Python 运行时
+> （`sidecar/python`，约 78 MB），`sidecar.rs` 会优先命中
+> `<安装目录>/sidecar/python/python.exe`；第 2 条里的 `final-codes/.venv`
+> 是编译期绝对路径，只对开发机有效。详见 [docs/运行时打包说明.md](docs/运行时打包说明.md)。
+
+## 3. Python 引擎
+
+`sidecar/main_engine.py` 现在**强制真实计算**，不再读取任何现成 CSV：
+
+```bash
+python main_engine.py --out_db results.db \
+    --start "2026-08-01 00:00:00" --end "2026-08-03 00:00:00" \
+    [--step 60] [--max-sats 0] [--jobs 0] [--no-illum] \
+    [--tle 导入的TLE] [--stations 导入的站址] \
+    [--high-priority 高优先级.txt] [--mid-priority 中优先级.txt] [--low-priority 低优先级.txt] \
+    [--input_dir 算法目录]
+```
+
+| 阶段 | 动作 | 进度区间 |
+| --- | --- | --- |
+| 1/3 | `search_all_stars.py` 算可见窗口（`--fast --illum`） | 2 → 60% |
+| 2/3 | `均衡.py` 生成排程（内部再调 optimize + improve） | 60 → 88% |
+| 3/3 | 写 `windows / occupancy / stations / meta` | 88 → 100% |
+
+- 缺 TLE / 站址 / 算法脚本 / numpy / skyfield 时直接 `{"type":"error"}` 退出，不降级；
+- 导入的 TLE / 站址会先复制进 `runs/<时间戳>/data/` 再交给算法，不动原始目录；
+- 中间产物（windows.csv / schedule.csv）保留在 `runs/<时间戳>/`，便于复核；
+- 写库用 WAL，Rust 可并发只读。
+
+stdout 协议：`progress {current,total}` / `log {level,message}` / `done {db_path,total,scheduled,max_score}` / `error {message}`。
+
+## 4. Rust 端
 
 | 命令 | 作用 |
 | --- | --- |
-| start_mock_calculation | 需求 2·任务 3：tauri::async_runtime::spawn + tokio 每 100 ms 一次，循环 100 次 |
-| cancel_planning | 置取消位并 kill Sidecar，Mock 循环下一次 tick 退出 |
-| start_planning | 第三阶段预留：启动 Python Sidecar |
-| probe_environment | 返回 Python / 脚本路径 / 平台，写进状态栏 |
-| export_result | 把已加载的切片写成 CSV，返回路径 |
+| start_real_calculation | 用上面的 venv python 拉起引擎（`creation_flags(0x08000000)` 隐藏控制台），逐行转发事件 |
+| get_windows_paginated | SQLite `COUNT(*)` + `ORDER BY score DESC, id LIMIT ? OFFSET ?` |
+| get_occupancy / get_stations / get_db_info | 聚合表、站址表、meta |
+| save_task_config / get_all_tasks / delete_task | 任务配置读写：app_data/tasks/<id>.json（id 只允许字母/数字/-/_，防路径穿越）；删除任务时顺带删掉它的结果库 |
+| set_active_db | 切换当前活动结果库（app_data/results/<task_id>.db）；传空表示没有结果库 |
+| get_gantt_data | 按任务取已排程窗口（station / start_time / duration / score）供甘特图 |
+| get_satellite_trajectory | 单颗卫星星下点轨迹：跑一次 satellite_track.py（Skyfield），返回经纬高数组 |
+| read_text_file / export_result / cancel_planning | 导入读取、导出、取消 |
 
-事件契约：
+依赖 `rusqlite 0.43 (bundled)`；连接只读 + `busy_timeout 5s`。
 
-```
-calc-progress  { current: number, total: number }
-```
+## 5. 前端
 
-前端 useCalcProgress() 在 App 挂载时 listen 一次，回调写入 Store：
+- 左栏拖入 TLE / 站址 → 拿到真实绝对路径（Tauri 原生拖拽）→ 随「开始规划」传给引擎；
+- 左栏「优先级目标」可分别上传 **高 / 中 / 低** 三份清单（编目号逗号分隔，高 5 分 / 中 3 分 / 低 2 分）。点击选择时内容会落盘到 `%APPDATA%/com.kaiyun.satobs.planner/priority/`并拿到真实路径，拖拽则直接使用原路径；未上传的等级沿用随包清单；
+- **观测时域可改**：「高级约束」抽屉顶部有「观测时域（UTC）」——开始时间输入框 + 2/3/6/7 天快捷按钮 + 自定义 1–720 h，结束时间实时回显；顶栏的日期/时长也可以点开这个抽屉。默认 6 天（2026-08-01 → 08-07）；
+- 「高级约束」抽屉新增**计算规模**：时间网格（s）、目标上限（颗，0=全部）、光照约束开关；
+- 窗口表 / 计划表不再支持导入（由算法现场生成，拖 CSV 会提示）；
+- 列表、甘特图、详情、导出全部读结果库；`calc-done` 后自动刷新站址与分页；
+- 浏览器预览（无 Tauri）用 `src/lib/preview.ts` 兜底，仅用于看界面。
 
-```
-setCalcProgress(current, total)  -> 计算中: 45 / 100、阶段文案、耗时
-current >= total                -> finishCalc()（任务转为已保存 + 完成日志与告警）
-```
+## 6. 任务生命周期（Launchpad）
 
-浏览器直开（无 Tauri IPC）时，backend.ts 用同样的 100 步 × 100 ms 定时器本地模拟，
-所以界面、状态栏、日志在纯前端也能完整验证。
+- 启动进入 **任务中心**：顶部「新建观测任务」+ 历史任务卡片（状态 / 创建时间 / TLE·站址·优先级 / 上次结果）。
+- 卡片点击进入工作区；删除任务有二次确认；右上角可刷新。
+- 工作区顶栏：`[← 返回任务列表]`、任务名（点击重命名）、状态标签、可点击的观测时域；
+  计算进行中返回会弹「计算仍在进行中」确认，确认后终止计算再返回。
+- 任务配置保存为 `app_data/tasks/<task_id>.json`，字段即 `TaskConfig`：
+  `id / name / createdAt / updatedAt / status / filePaths（五份输入）/ startUtc / horizonHours / calcOptions / dbPath / totalWindows / scheduledWindows / lastRunAt`。
+- 保存时机：工作区内 `currentTask` 任何变化（改名、导入、改时域、改计算规模、状态流转）都会防抖 500 ms 自动写盘；
+  开始规划 / 完成 / 失败也会即时落盘。
+- 视图切换只用一个布尔 `isInWorkspace`；事件监听（进度、拖拽、环境探测）挂在 App 层，切页面不会丢。
 
-## 6. 验收对照
+**任务与结果库一一对应**：每个任务的结果写在 `app_data/results/<task_id>.db`（`start_real_calculation` 的 `taskId` 决定路径），
+Rust 端只读「当前活动库」，由 `set_active_db` 在进入任务时切换。新建任务会把活动库清空，所以右侧列表、甘特图、3D 场景的地面站、
+状态栏的结果库信息全部是空的，直到这个任务自己跑完一次。删除任务会连它的结果库一起删。
 
-第二阶段：
+> 兼容性：本次改动之前创建的任务，其结果都写在旧的共享 `results.db` 里；这些任务现在打开会是空的，重新跑一次即可生成属于自己的结果库。
 
-- [x] types/index.ts 定义 WindowData / WindowFilters（字段与需求一致）
-- [x] Store 只保留 windowsList / totalWindowsCount / isLoadingWindows / windowFilters 与四个指定动作
-- [x] 右侧列表 @tanstack/react-virtual 虚拟滚动 + 触底加载，pageSize = 100
-- [x] mockFetchWindows 模拟 600,000 条、500 ms 延时、按页确定性生成
-- [x] 统计栏动态显示「当前显示: N 条 / 总计: M 条」
-- [x] 开始规划 -> invoke('start_mock_calculation')，Rust 100 次 × 100 ms emit calc-progress
-- [x] useCalcProgress 监听事件并实时渲染「计算中: 45 / 100」进度条
-- [x] Rust 单测：事件载荷序列化、Sidecar 协议行解析、端到端 Sidecar 调用
+## 7. 3D 场景与甘特图（第五阶段）
 
-第一阶段（保持）：五大区块 100vh 布局、预设/权重下拉、数据源导入、高级约束抽屉、
-3D 场景占位（按需单目标轨道）、甘特占用热力、详情抽屉、日志/告警面板。
+### CesiumJS（中间上半部分）
 
-## 7. 运行
+- `src/components/CesiumViewer.tsx`，**完全离线**初始化：
+  `baseLayer: false` + `terrainProvider: new Cesium.EllipsoidTerrainProvider()`，不请求 Cesium Ion / 在线底图 / 在线地形；
+  关闭 animation / timeline / geocoder / baseLayerPicker 等控件，隐藏 credit。
+- 图形资源：`vite.config.ts` 在 dev 用中间件把 `node_modules/cesium/Build/Cesium` 挂到 `/cesium`，
+  构建结束时复制 `Workers / ThirdParty / Assets / Widgets` 到 `dist/cesium`，并 `define: { CESIUM_BASE_URL: "/cesium" }`。
+- 默认只画地球 + 当前任务的地面站（点 + 标签）。
+- **按需轨迹**：点选一条窗口后调用 `get_satellite_trajectory(卫星名, 起, 止)`；
+  Rust 用 venv 里的 Python 跑 `sidecar/satellite_track.py`（Skyfield 传播该星的 TLE，取 ±45 min 弧段），
+  返回经纬高后画：轨道折线 + 采样点、星下点虚线（可选）、地面站到卫星的可见性波束，并 `camera.flyTo` 过去。
+
+### ECharts 甘特图（中间下半部分）
+
+- `src/components/GanttChart.tsx`（`echarts-for-react` + 现有 echarts 模块化注册，custom 系列）。
+- 数据来自 `get_gantt_data(task_id)`：只取 `scheduled = 1` 的窗口，按开始时间排序，最多 3 万条。
+- Y 轴为地面站，X 轴 UTC 时间；色块颜色随得分；`dataZoom`（inside + slider）都用 `filterMode: "weakFilter"`，
+  初始只看 1/4 时间跨度，上万色块也只渲染可视范围；点色块可直接选中该窗口。
+
+### 联动
+
+| 触发 | 结果 |
+| --- | --- |
+| 右侧列表点选 | `selectedWindow` 更新；甘特图该块变金色 + 画垂直游标线；Cesium 飞到该星并画轨迹与波束 |
+| 点甘特图色块 | 同上（并打开详情抽屉） |
+| 取消选中 / 切换任务 | 轨迹与高亮一起清空 |
+
+> 说明：无头浏览器（SwiftShader）对 Cesium 的 polyline 支持很差，所以轨道额外用采样点绘制；
+> 桌面端 WebView2 下折线正常。
+
+## 8. 实测（本机 Windows / 8 进程并行）
+
+| 配置 | 结果 | 耗时 |
+| --- | --- | --- |
+| 50 颗 × 24 h × 60 s + 光照 | 296 窗口 / 50 已排程 | ~1.0 s |
+| 500 颗 × 24 h × 60 s + 光照 | 3,283 窗口 / 500 已排程 | 1.9 s |
+| 10,000 颗 × 48 h × 60 s | 200,582 窗口 / 3,793 已排程 | 44.3 s |
+| 10,000 颗 × 48 h × 20 s | 204,494 窗口 / 3,748 已排程 | 60 s |
+| **10,000 颗 × 6 天 × 60 s（应用默认）** | **599,158 窗口 / 11,718 已排程** | **174 s** |
+| 10,000 颗 × 6 天 × 20 s（官方口径，对照原始 609,765） | 610,997 窗口 / 11,587 已排程 | 181 s |
+
+窗口数随时域线性增长：48 h ≈ 20 万，6 天 ≈ 60 万（与 `final-codes` 的 609,765 条同一量级，差异来自 60 s vs 20 s 网格）。结果库在 `%APPDATA%/com.kaiyun.satobs.planner/results.db`，
+分页查询首页 0.1 ms、第 500 页 1.4 ms、带过滤 2.8 ms。
+
+Rust 单测 5 个全绿，其中 `engine_writes_sqlite_that_rust_can_page` 会真跑一次「20 颗 × 6 h」的
+窗口搜索 + 排程 + 入库，再断言分页/过滤/站址。
+
+## 9. 跑起来
 
 ```bash
 pnpm install
-pnpm tauri dev      # 桌面端（Rust + WebView2，走真实的 IPC / 事件）
-pnpm dev            # 只跑前端：http://localhost:1420（本地模拟进度兜底）
-pnpm build          # tsc + vite build
+pnpm tauri dev      # 桌面端：先进任务中心，新建 / 载入任务后进工作区
+pnpm dev            # 浏览器预览（兜底数据）
+pnpm build
 cargo test --manifest-path src-tauri/Cargo.toml
+
+# 打安装包：必须先准备随包 Python 运行时，否则装出来的引擎没有解释器可用
+pwsh -File scripts/prepare-engine-runtime.ps1
+pnpm tauri build
 ```
 
-> src-tauri/.cargo/config.toml 指向 rsproxy 镜像（国内直连 index.crates.io 会卡住）；
-> 能直连时删掉该文件即可，Cargo.lock 里记录的仍是标准源。
+## 10. 已修的上游问题
 
-## 8. 第三阶段建议
+`search_all_stars.py` 并行模式在 `summarize_csv` 里引用了未定义的 `lv_name`，
+会在结果写完后抛 `NameError`（退出码 1，窗口其实已经算完）。
+已在 `sidecar/算法原始代码/` 和 `final/final-codes/` 两份副本里补上局部变量。
 
-1. 把 mockFetchWindows / mockFetchOccupancy 换成 invoke('fetch_windows' / 'fetch_occupancy')，签名不变；
-2. Rust 侧接 SQLite（窗口表 60 万行，建 (score DESC, start_time) 索引与 (station, hour) 聚合表），
-   分页用 keyset 分页（WHERE (score, id) < (?, ?)）而不是 OFFSET/LIMIT；
-3. start_mock_calculation 换成 start_real_calculation：拉起 Python Sidecar，解析它的 JSON 行，
-   继续用 calc-progress 推进度，前端无需改动；
-4. Cesium 场景改为接收单目标 orbit，选中窗口时按需加载。
+## 11. 下一步
 
-## 9. 团队协作（新同学先读这节）
+1. 用 PyInstaller 把引擎打成无依赖 exe，替换 venv 依赖；
+2. 深翻页改 keyset 分页；
+3. CesiumJS 场景接单目标轨道；
+4. 任务级结果库已落地，可继续做「多任务并行计算队列」。
+## 12. 团队协作（新同学先读这节）
 
 仓库：<https://github.com/YZ-tr/zhijiangxingxun>　　类型：**私有仓库**（需要被邀请才能 clone）
 
-### 9.1 一次性环境准备（约 20 分钟）
+### 12.1 一次性环境准备（约 20 分钟）
 
 | 需要 | 说明 |
 | --- | --- |
 | Git for Windows | <https://git-scm.com/download/win> |
-| GitHub CLI（<code>gh</code>） | <https://cli.github.com/>　用来登录、开 PR，AI 助手也靠它干活 |
-| Node.js 20/22 LTS + pnpm | 装完 Node 后：<code>corepack enable</code>，或 <code>npm i -g pnpm</code> |
-| Rust（rustup） | <https://rustup.rs/>　选 <code>stable-x86_64-pc-windows-msvc</code> |
+| GitHub CLI（`gh`） | <https://cli.github.com/>　用来登录、开 PR，AI 助手也靠它干活 |
+| Node.js 20/22 LTS + pnpm | 装完 Node 后：`corepack enable`，或 `npm i -g pnpm` |
+| Rust（rustup）+ VS Build Tools | <https://rustup.rs/>　选 `stable-x86_64-pc-windows-msvc` |
 | WebView2 | Win10/11 一般自带；缺的话装 Evergreen Runtime |
 
 ~~~bash
@@ -188,13 +238,13 @@ pnpm tauri dev
 > 拿不到仓库 = 还没被加为协作者。管理员在仓库 <code>Settings → Collaborators → Add people</code> 里
 > 填你的**用户名 / 全名 / 邮箱**都行；邮箱邀请有效期 7 天，过期请让管理员重发。
 
-### 9.2 三条铁律
+### 12.2 三条铁律
 
-1. **main 只读**：谁都不直接往 main 推，更不许 <code>push --force</code>。
-2. **一人一分支**：<code>feat/&lt;你的名字&gt;-&lt;做什么&gt;</code>，例：<code>feat/lisi-gantt-filter</code>。
-3. **走 PR 合并**：PR 里至少能跑通 <code>pnpm check</code>（类型检查），管理员 review 后合并。
+1. **main 只读**：谁都不直接往 main 推，更不许 `push --force`。
+2. **一人一分支**：`feat/<你的名字>-<做什么>`，例：`feat/lisi-gantt-filter`。
+3. **走 PR 合并**：PR 里至少跑通 `pnpm check`（类型检查），管理员 review 后合并。
 
-### 9.3 用 AI 助手提交改动（推荐方式，不用背命令）
+### 12.3 用 AI 助手提交改动（推荐方式，不用背命令）
 
 把下面**整段**复制给你的 AI 编程工具（Claude Code / Cursor / Codex / DSH / Copilot Agent 都可以），
 把两个尖括号占位替换成你自己的内容，然后发送：
@@ -206,7 +256,7 @@ pnpm tauri dev
 请严格按下面的流程执行：
 1. git switch main && git pull --ff-only
 2. 新建分支：git switch -c feat/<简短英文描述>，例如 feat/sat-id-filter
-3. 只改本次任务相关的文件；绝对不要动 node_modules/、dist/、src-tauri/target/、
+3. 只改本次任务相关的文件；绝对不要动 node_modules/、dist/、src-tauri/target/、sidecar/python/、
    sidecar 下的 windows_*.csv（这些已被 .gitignore 排除，硬加进来会撑爆仓库）
 4. 改完运行 pnpm check；如果改了 Rust 代码，再运行 cargo check --manifest-path src-tauri/Cargo.toml
 5. 运行 git status 和 git diff --stat 自查：确认没有夹带密钥、日志、临时文件、大文件
@@ -226,14 +276,14 @@ pnpm tauri dev
 | 同步最新代码 | 「拉一下 main 的最新代码，把我的分支变基上去，冲突你解决」 |
 | 冲突了 | 「我的分支和 main 冲突了，逐处解决并告诉我每处怎么取舍」 |
 
-### 9.4 AI 也禁止做的四件事
+### 12.4 AI 也禁止做的四件事
 
-- 不许 <code>git push --force</code> 到 main 或别人的分支
-- 不许提交 <code>node_modules</code> / <code>dist</code> / <code>src-tauri/target</code> / <code>.env</code> / 任何 token、账号密码
-- 不许提交 <code>sidecar/**/windows_*.csv</code>（40 MB+ 的算法生成物，需要时重新算）
-- 不许为了让检查变绿去改测试、删断言、注释掉 <code>pnpm check</code>
+- 不许 `git push --force` 到 main 或别人的分支
+- 不许提交 `node_modules` / `dist` / `src-tauri/target` / `sidecar/python` / `.env` / 任何 token、账号密码
+- 不许提交 `sidecar/**/windows_*.csv`（40 MB+ 的算法生成物，需要时重新算）
+- 不许为了让检查变绿去改测试、删断言、注释掉 `pnpm check`
 
-### 9.5 不用 AI 的等价命令
+### 12.5 不用 AI 的等价命令
 
 ~~~bash
 git switch main && git pull --ff-only
@@ -246,14 +296,13 @@ git push -u origin feat/你的名字-任务
 gh pr create --fill        # 用提交信息自动填 PR 标题/正文
 ~~~
 
-### 9.6 常见问题
+### 12.6 常见问题
 
 | 现象 | 原因与处理 |
 | --- | --- |
-| <code>fatal: 需要指定 user.email</code> / <code>Author identity unknown</code> | 没配身份，回到 9.1 的第 2 步 |
-| <code>remote: Permission denied</code> / <code>403</code> | 登录的不是被邀请的账号；<code>gh auth login</code> 换成自己账号，或确认邀请已接受 |
-| <code>! [rejected] ... (fetch first)</code> | 远端有新提交，先 <code>git pull --rebase</code> 再 push |
-| 邀请链接 7 天后失效 | 管理员 <code>Settings → Collaborators</code> 重发 |
-| <code>pnpm install</code> 报 <code>ERR_PNPM_OUTDATED_LOCKFILE</code> | 不要删 lockfile，先 <code>pnpm install --frozen-lockfile</code> 看提示，再问管理员 |
-| commit 里混进了 43 MB 的 CSV | 已被 .gitignore 排除；若已提交：<code>git rm --cached &lt;文件&gt;</code> 后重新提交，历史已污染则找管理员 |
-| <code>cargo</code> 下载依赖卡住 | <code>src-tauri/.cargo/config.toml</code> 已指向 rsproxy 国内镜像，保持别删 |
+| `fatal: 需要指定 user.email` / `Author identity unknown` | 没配身份，回到 12.1 的第 2 步 |
+| `remote: Permission denied` / `403` | 登录的不是被邀请的账号；`gh auth login` 换成自己账号，或确认邀请已接受 |
+| `! [rejected] ... (fetch first)` | 远端有新提交，先 `git pull --rebase` 再 push |
+| 邀请链接 7 天后失效 | 管理员 `Settings → Collaborators` 重发 |
+| `pnpm install` 报 `ERR_PNPM_OUTDATED_LOCKFILE` | 不要删 lockfile，先 `pnpm install --frozen-lockfile` 看提示 |
+| 装出来的应用点「开始规划」没反应 | 缺 `sidecar/python` 运行时：跑 `scripts/prepare-engine-runtime.ps1` 重新打包 |
