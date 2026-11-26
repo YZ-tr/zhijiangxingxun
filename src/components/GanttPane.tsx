@@ -1,208 +1,113 @@
 import { useEffect, useMemo, useState } from "react";
-import { Chart } from "./Chart";
-import type { ChartOption } from "../lib/echarts";
+import { GanttChart } from "./GanttChart";
+import { fetchGanttData } from "../lib/backend";
 import { useStore } from "../store/useStore";
-import type { OccupancyCell } from "../types";
-import { EPOCH_UTC } from "../data/mock";
-import { mockFetchOccupancy } from "../mocks/windowApi";
-import { fmtHour, fmtNumber } from "../lib/format";
-
-const CELL_MS = 3600 * 1000;
-
-function densityColor(ratio: number): string {
-  const from = [26, 43, 55];
-  const to = [103, 185, 213];
-  const mixed = from.map((value, index) => Math.round(value + (to[index] - value) * ratio));
-  return "rgb(" + mixed.join(",") + ")";
-}
+import type { GanttRow } from "../types";
+import { fmtDateTime, fmtNumber } from "../lib/format";
 
 /**
- * 下半部分：地面站资源占用甘特图。
- * 600,000 条窗口不会下发到前端，这里只吃「站 × 1 小时」的服务端聚合结果（mockFetchOccupancy）。
+ * 中间下半部分：地面站资源甘特图。
+ * 数据来自 Rust 的 get_gantt_data(task_id)（SQLite 只读，按开始时间排序），
+ * 只有选中任务的结果库存在时才有内容。
  */
 export function GanttPane({ className }: { className?: string }) {
+  const task = useStore((state) => state.currentTask);
+  const dbRevision = useStore((state) => state.dbRevision);
   const stations = useStore((state) => state.stations);
-  const horizonHours = useStore((state) => state.activeTask.horizonHours);
+  const selectedWindow = useStore((state) => state.selectedWindow);
+  const selectWindow = useStore((state) => state.selectWindow);
 
-  const [cells, setCells] = useState<OccupancyCell[] | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [rows, setRows] = useState<GanttRow[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const taskId = task?.id ?? null;
 
   useEffect(() => {
+    if (!taskId) {
+      setRows([]);
+      return;
+    }
     let cancelled = false;
-    setLoading(true);
-    setCells(null);
-    void mockFetchOccupancy(
-      stations.map((station) => station.name),
-      horizonHours,
-    ).then((data) => {
-      if (cancelled) return;
-      setCells(data);
-      setLoading(false);
-    });
+    setRows(null);
+    setError(null);
+    void fetchGanttData(taskId)
+      .then((data) => {
+        if (!cancelled) setRows(data);
+      })
+      .catch((rawError) => {
+        if (cancelled) return;
+        const message = String(rawError);
+        setRows([]);
+        setError(message.includes("未生成结果库") ? null : message);
+      });
     return () => {
       cancelled = true;
     };
-  }, [stations, horizonHours]);
+  }, [taskId, dbRevision]);
 
-  const horizonStart = EPOCH_UTC;
-  const horizonEnd = horizonStart + horizonHours * CELL_MS;
+  /** Y 轴：优先用结果库里的站址，没有就从甘特数据里取 */
+  const stationNames = useMemo(() => {
+    if (stations.length > 0) return stations.map((station) => station.name);
+    const names = new Set<string>();
+    (rows ?? []).forEach((row) => names.add(row.station));
+    return Array.from(names).sort();
+  }, [stations, rows]);
 
   const stats = useMemo(() => {
-    const list = cells ?? [];
-    let maxCount = 1;
-    let conflictCells = 0;
-    let totalWindows = 0;
-    for (const cell of list) {
-      if (cell.count > maxCount) maxCount = cell.count;
-      if (cell.conflicts > 0) conflictCells += 1;
-      totalWindows += cell.count;
-    }
-    return { maxCount, conflictCells, totalWindows };
-  }, [cells]);
+    const list = rows ?? [];
+    if (list.length === 0) return null;
+    const first = Date.parse(list[0].startTime);
+    const last = Date.parse(list[list.length - 1].startTime) + list[list.length - 1].duration * 1000;
+    return { first, last, count: list.length };
+  }, [rows]);
 
-  const stationIndex = useMemo(() => {
-    const map = new Map<string, number>();
-    stations.forEach((station, index) => map.set(station.name, index));
-    return map;
-  }, [stations]);
-
-  const option = useMemo<ChartOption>(() => {
-    const seriesData = (cells ?? []).map((cell) => {
-      const startMs = Date.parse(cell.hourStart);
-      return {
-        value: [startMs, stationIndex.get(cell.station) ?? 0, startMs + CELL_MS, cell.count, cell.conflicts > 0 ? 1 : 0],
-        name: cell.station,
-      };
-    });
-
-    return {
-      animation: false,
-      grid: { left: 78, right: 14, top: 12, bottom: 24 },
-      tooltip: {
-        trigger: "item",
-        backgroundColor: "#0f151b",
-        borderColor: "#2b3844",
-        borderWidth: 1,
-        padding: [6, 8],
-        textStyle: { color: "#dce4eb", fontSize: 11 },
-        formatter: (params: unknown) => {
-          const payload = params as { name?: string; value?: number[]; marker?: string };
-          const value = payload.value ?? [0, 0, 0, 0, 0];
-          const stamp = (ms: number) => {
-            const date = new Date(ms);
-            const pad = (input: number) => String(input).padStart(2, "0");
-            return pad(date.getUTCMonth() + 1) + "-" + pad(date.getUTCDate()) + " " + pad(date.getUTCHours()) + ":00";
-          };
-          return (
-            (payload.marker ?? "") +
-            "<b>" +
-            (payload.name ?? "") +
-            "</b><br/><span style='font-family:monospace'>" +
-            stamp(value[0]) +
-            " – " +
-            stamp(value[2]) +
-            "</span><br/>占用窗口 <b>" +
-            fmtNumber(value[3]) +
-            "</b> 个" +
-            (value[4] ? "<br/><span style='color:#c66f68'>存在排程冲突</span>" : "")
-          );
-        },
-      },
-      xAxis: {
-        type: "time",
-        min: horizonStart,
-        max: horizonEnd,
-        axisLine: { lineStyle: { color: "#1e2832" } },
-        axisTick: { show: false },
-        axisLabel: { color: "#7e8b98", fontSize: 9, hideOverlap: true, formatter: (value: number) => fmtHour(value) },
-        splitLine: { show: true, lineStyle: { color: "rgba(30,40,50,0.9)" } },
-      },
-      yAxis: {
-        type: "category",
-        inverse: true,
-        data: stations.map((station) => station.name),
-        axisLine: { lineStyle: { color: "#1e2832" } },
-        axisTick: { show: false },
-        axisLabel: { color: "#8694a1", fontSize: 10, margin: 8 },
-        splitLine: { show: true, lineStyle: { color: "rgba(30,40,50,0.9)" } },
-      },
-      dataZoom: [{ type: "inside", xAxisIndex: 0, filterMode: "none" }],
-      series: [
-        {
-          type: "custom",
-          name: "资源占用",
-          renderItem: (params: unknown, api: any): any => {
-            const coordSys = (params as { coordSys: { x: number; y: number; width: number; height: number } }).coordSys;
-            const startPoint = api.coord([api.value(0), api.value(1)]);
-            const endPoint = api.coord([api.value(2), api.value(1)]);
-            const band = api.size([0, 1])[1] as number;
-            const height = Math.max(5, band * 0.62);
-            const left = Math.max(startPoint[0], coordSys.x);
-            const right = Math.min(endPoint[0], coordSys.x + coordSys.width);
-            if (right <= left) return null;
-            const width = Math.max(2, right - left);
-            const count = api.value(3) as number;
-            const conflict = api.value(4) as number;
-            const ratio = Math.min(1, Math.max(0.08, count / stats.maxCount));
-            const top = startPoint[1] - height / 2;
-            const base = {
-              type: "rect",
-              shape: { x: left, y: top, width, height },
-              style: { fill: densityColor(ratio), opacity: 0.95 },
-            };
-            if (!conflict) return base;
-            return {
-              type: "group",
-              children: [
-                base,
-                { type: "rect", shape: { x: left, y: top, width, height }, style: { fill: "#c66f68", opacity: 0.22 } },
-                { type: "rect", shape: { x: left, y: top + height - 2.4, width, height: 2.4 }, style: { fill: "#c66f68", opacity: 0.95 } },
-              ],
-            };
-          },
-          encode: { x: [0, 2], y: 1 },
-          data: seriesData,
-          markLine: {
-            silent: true,
-            symbol: "none",
-            lineStyle: { color: "#c9a24f", type: "dashed", width: 1, opacity: 0.7 },
-            label: { formatter: "T+0", color: "#c9a24f", fontSize: 9, position: "insideEndTop" },
-            data: [{ xAxis: horizonStart + horizonHours * CELL_MS * 0.28 }],
-          },
-        },
-      ],
-    };
-  }, [cells, stationIndex, stations, horizonStart, horizonEnd, horizonHours, stats.maxCount]);
+  const loading = rows === null;
+  const empty = !loading && (rows?.length ?? 0) === 0;
 
   return (
-    <section className={"flex min-h-0 min-w-0 flex-col border-t border-line-strong " + (className ?? "")} aria-label="地面站资源占用甘特图">
+    <section className={"flex min-h-0 min-w-0 flex-col border-t border-line-strong " + (className ?? "")} aria-label="地面站资源甘特图">
       <div className="flex h-[36px] flex-none items-center gap-2 overflow-hidden border-b border-line bg-panel px-3">
-        <span className="whitespace-nowrap text-[12px] font-semibold tracking-[0.03em]">地面站资源占用</span>
-        <span className="num whitespace-nowrap text-[11px] text-faint">UTC · {horizonHours} h · 1 h/格</span>
+        <span className="whitespace-nowrap text-[12px] font-semibold tracking-[0.03em]">地面站资源甘特图</span>
+        <span className="num whitespace-nowrap text-[11px] text-faint">UTC · 已排程窗口</span>
         <span className="min-w-[8px] flex-1" />
-        <div className="hidden flex-none items-center gap-2 pr-1 min-[1280px]:flex">
-          <span className="whitespace-nowrap text-[11px] text-muted">占用密度</span>
-          <span className="h-[6px] w-[52px] flex-none rounded-[1px]" style={{ background: "linear-gradient(90deg,#1a2b37,#67b9d5)" }} />
-          <span className="num whitespace-nowrap text-[11px] text-faint">1–{fmtNumber(stats.maxCount)}</span>
-          <span className="mx-1 h-[10px] w-px flex-none bg-line-strong" />
-          <span className="flex flex-none items-center gap-1.5 whitespace-nowrap text-[11px] text-muted">
-            <i className="inline-block h-[2px] w-[8px] rounded-[1px] bg-danger" />
-            冲突
+        <div className="hidden flex-none items-center gap-3 pr-1 min-[1280px]:flex">
+          <span className="flex items-center gap-1.5 whitespace-nowrap text-[11px] text-muted">
+            <i className="inline-block h-[7px] w-[10px] rounded-[1px]" style={{ background: "rgb(126,200,224)" }} />
+            已排程
+          </span>
+          <span className="flex items-center gap-1.5 whitespace-nowrap text-[11px] text-muted">
+            <i className="inline-block h-[7px] w-[10px] rounded-[1px]" style={{ background: "var(--color-accent)" }} />
+            选中
           </span>
         </div>
-        <span className="h-[12px] w-px flex-none bg-line-strong" />
-        <span className="num hidden whitespace-nowrap text-[11px] text-faint min-[1280px]:inline">
-          聚合 {fmtNumber(stats.totalWindows)} 窗口 · {fmtNumber(stats.conflictCells)} 冲突格
+        <span className="h-[14px] w-px flex-none bg-line-strong" />
+        <span className="num whitespace-nowrap text-[11px] text-faint">
+          {stationNames.length} 站 · {stats ? fmtNumber(stats.count) + " 项窗口" : "0 项窗口"}
+          {stats ? " · " + fmtDateTime(stats.first).slice(5, 16) + " 起" : ""}
         </span>
       </div>
 
       <div className="relative min-h-0 flex-1 bg-panel">
-        <Chart option={option} className="h-full w-full" ariaLabel="地面站资源占用甘特图" />
-        {loading || cells === null ? (
+        {rows !== null && rows.length > 0 ? (
+          <GanttChart rows={rows} stations={stationNames} selected={selectedWindow} onSelect={selectWindow} />
+        ) : null}
+
+        {loading ? (
           <div className="absolute inset-0 grid place-items-center bg-panel/80">
             <div className="flex items-center gap-2 text-[11px] text-faint">
               <span className="inline-block h-[10px] w-[10px] animate-spin rounded-full border border-line-strong border-t-primary" />
-              正在聚合 {stations.length} 站 × {horizonHours} 小时占用…
+              正在读取已排程窗口…
+            </div>
+          </div>
+        ) : null}
+
+        {empty ? (
+          <div className="absolute inset-0 grid place-items-center bg-panel/80 px-6 text-center">
+            <div className="flex flex-col items-center gap-1">
+              <span className="text-[12px] text-ink-2">{error ? "甘特数据不可用" : "尚无排程数据"}</span>
+              <span className="max-w-[340px] text-[11px] leading-relaxed text-faint">
+                {error ?? "运行一次规划后，已排程窗口会写进这个任务的结果库，这里只读已排程记录"}
+              </span>
             </div>
           </div>
         ) : null}

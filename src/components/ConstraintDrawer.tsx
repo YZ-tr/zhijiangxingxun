@@ -1,5 +1,7 @@
-import { X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Clock, X } from "lucide-react";
 import { useStore } from "../store/useStore";
+import { fmtDateTime, parseEngineTime, toEngineTime } from "../lib/format";
 import { SCORE_KEYS, SCORE_LABELS } from "../data/mock";
 import type { AdvancedConstraints } from "../types";
 
@@ -46,10 +48,33 @@ export function ConstraintDrawer() {
   const setDrawer = useStore((state) => state.setDrawer);
   const preset = useStore((state) => state.activePreset);
   const weights = useStore((state) => state.activeWeightProfile);
+  const setCalcOptions = useStore((state) => state.setCalcOptions);
+  const task = useStore((state) => state.currentTask);
+  const setTaskWindow = useStore((state) => state.setTaskWindow);
+
+  const calcOptions = task?.calcOptions ?? { stepSeconds: 60, maxSats: 0, illum: true };
+  const [startDraft, setStartDraft] = useState(() => (task ? toEngineTime(task.startUtc).slice(0, 16) : ""));
+  const [startError, setStartError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (task) setStartDraft(toEngineTime(task.startUtc).slice(0, 16));
+  }, [task?.startUtc]);
+
+  const commitStart = () => {
+    const parsed = parseEngineTime(startDraft);
+    if (parsed === null) {
+      setStartError("格式应为 YYYY-MM-DD HH:mm（UTC）");
+      return;
+    }
+    setStartError(null);
+    setTaskWindow({ startUtc: new Date(parsed).toISOString() });
+  };
+
+  const endMs = task ? Date.parse(task.startUtc) + task.horizonHours * 3600 * 1000 : 0;
 
   const patch = (key: keyof AdvancedConstraints) => (value: number) => setConstraints({ [key]: value } as Partial<AdvancedConstraints>);
 
-  if (!open) return null;
+  if (!open || !task) return null;
 
   return (
     <section
@@ -70,6 +95,65 @@ export function ConstraintDrawer() {
           约束即时写入全局 Store，改动会把任务标记为「未保存」，下一次规划生效。
         </p>
 
+        <div className="mb-4 rounded-tool border border-line bg-[#0a0f14] px-2 py-2">
+          <div className="mb-2 flex items-center gap-1.5">
+            <Clock size={11} className="text-primary" />
+            <span className="text-[11px] tracking-[0.06em] text-faint">观测时域（UTC）</span>
+            <span className="num ml-auto text-[11px] text-ink-2">{task.horizonHours} h</span>
+          </div>
+          <label className="grid gap-1">
+            <span className="field-label">
+              <span>开始时间</span>
+              <span className="field-unit">YYYY-MM-DD HH:mm</span>
+            </span>
+            <input
+              className="tool-input"
+              value={startDraft}
+              spellCheck={false}
+              onChange={(event) => {
+                setStartDraft(event.target.value);
+                setStartError(null);
+              }}
+              onBlur={commitStart}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  commitStart();
+                }
+              }}
+              aria-label="观测开始时间（UTC）"
+            />
+          </label>
+          {startError ? <p className="mt-1 text-[11px] text-danger">{startError}</p> : null}
+          <div className="mt-2 flex items-center gap-1">
+            {[48, 72, 144, 168].map((hours) => (
+              <button
+                key={hours}
+                type="button"
+                className="h-[22px] flex-1 rounded-[2px] border border-line text-[11px] text-muted transition-colors hover:border-line-strong hover:text-ink"
+                style={
+                  task.horizonHours === hours
+                    ? { borderColor: "var(--color-primary)", background: "var(--color-primary-dim)", color: "var(--color-primary-hi)" }
+                    : undefined
+                }
+                onClick={() => setTaskWindow({ horizonHours: hours })}
+              >
+                {hours % 24 === 0 ? hours / 24 + " 天" : hours + " h"}
+              </button>
+            ))}
+          </div>
+          <NumberField
+            label="观测时长"
+            unit="h"
+            value={task.horizonHours}
+            min={1}
+            max={720}
+            step={1}
+            onChange={(value) => setTaskWindow({ horizonHours: value })}
+          />
+          <p className="num mt-1 text-[11px] leading-relaxed text-faint">结束：{fmtDateTime(endMs)}</p>
+        </div>
+
         <div className="grid grid-cols-2 gap-x-3 gap-y-3">
           <NumberField label="最小仰角" unit="deg" value={constraints.minElevDeg} min={0} max={80} onChange={patch("minElevDeg")} />
           <NumberField label="目标切换" unit="s" value={constraints.guardS} min={0} max={300} onChange={patch("guardS")} />
@@ -77,6 +161,41 @@ export function ConstraintDrawer() {
           <NumberField label="最大驻留" unit="s" value={constraints.maxDwellS} min={60} max={600} step={10} onChange={patch("maxDwellS")} />
           <NumberField label="复测冷却" unit="h" value={constraints.cooldownHours} min={0} max={168} onChange={patch("cooldownHours")} />
           <NumberField label="同站上限" unit="目标" value={constraints.maxSimultaneous} min={1} max={8} onChange={patch("maxSimultaneous")} />
+        </div>
+
+        <div className="mt-4 border-t border-line pt-3">
+          <div className="mb-2 text-[11px] tracking-[0.06em] text-faint">计算规模</div>
+          <div className="grid grid-cols-2 gap-x-3 gap-y-3">
+            <NumberField
+              label="时间网格"
+              unit="s"
+              value={calcOptions.stepSeconds}
+              min={10}
+              max={300}
+              step={10}
+              onChange={(value) => setCalcOptions({ stepSeconds: value })}
+            />
+            <NumberField
+              label="目标上限"
+              unit="颗"
+              value={calcOptions.maxSats}
+              min={0}
+              max={20000}
+              step={100}
+              onChange={(value) => setCalcOptions({ maxSats: value })}
+            />
+          </div>
+          <label className="checkbox mt-2">
+            <input
+              type="checkbox"
+              checked={calcOptions.illum}
+              onChange={(event) => setCalcOptions({ illum: event.target.checked })}
+            />
+            启用光照约束（测站黑夜 + 目标受照）
+          </label>
+          <p className="mt-1 text-[11px] leading-relaxed text-faint">
+            目标上限填 0 表示全部；10,000 颗 × 6 天 × 60 s 约 2 分钟，官方 20 s 网格约 3 分钟（8 进程并行）。
+          </p>
         </div>
 
         <div className="mt-4 border-t border-line pt-3">

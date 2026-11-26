@@ -27,10 +27,76 @@ export interface WindowFilters {
   onlyScheduled?: boolean;
 }
 
-/** 一页窗口响应 */
+/** 一页窗口响应（total 是过滤后的总数，maxScore 用于得分条归一化） */
 export interface WindowPage {
   data: WindowData[];
   total: number;
+  maxScore: number;
+}
+
+/** 地面站（来自结果库 stations 表） */
+export interface StationRow {
+  id: string;
+  name: string;
+  lon: number;
+  lat: number;
+  altM: number;
+}
+
+/** 结果库元信息 */
+export interface DbInfo {
+  dbPath: string;
+  total: number;
+  scheduled: number;
+  maxScore: number;
+  stations: number;
+  mode: string;
+  generatedAt: string;
+}
+
+/** 目标优先级等级：高 5 分 / 中 3 分 / 低 2 分 */
+export type PriorityLevel = "high" | "mid" | "low";
+
+/** 已上传的优先级目标清单（path 为 null 表示浏览器里只解析了内容） */
+export interface PriorityFileState {
+  fileName: string;
+  path: string | null;
+  count: number;
+}
+
+/** 拉起 Python 引擎的参数：TLE / 站址 / 优先级清单 + 观测时域 + 计算规模 */
+export interface RealCalcOptions {
+  /** 结果库归属任务（Rust 会写到 app_data/results/<taskId>.db） */
+  taskId?: string | null;
+  outDb?: string | null;
+  inputDir?: string | null;
+  tlePath?: string | null;
+  stationsPath?: string | null;
+  highPriorityPath?: string | null;
+  midPriorityPath?: string | null;
+  lowPriorityPath?: string | null;
+  start?: string | null;
+  end?: string | null;
+  step?: number | null;
+  maxSats?: number | null;
+  jobs?: number | null;
+  illum?: boolean | null;
+}
+
+/** 计算规模（高级约束抽屉里可调） */
+export interface CalcOptions {
+  stepSeconds: number;
+  maxSats: number;
+  illum: boolean;
+}
+
+/** calc-done 事件载荷 */
+export interface CalcDonePayload {
+  dbPath: string;
+  total: number;
+  scheduled: number;
+  maxScore: number;
+  elapsedMs: number;
 }
 
 /** 资源占用聚合单元：由后端按「站 × 1 小时」聚合，600,000 条窗口不会下发明细 */
@@ -46,14 +112,69 @@ export interface OccupancyCell {
 /* 任务 / 预设 / 数据源                                                 */
 /* ------------------------------------------------------------------ */
 
-export type TaskStatus = "saved" | "dirty" | "saving";
+/** 甘特图一行：一条已排程观测窗口 */
+export interface GanttRow {
+  id: number;
+  station: string;
+  startTime: string;
+  duration: number;
+  score: number;
+}
 
-export interface TaskInfo {
+/** 单星轨迹点（经纬度 / 海拔 km） */
+export interface TrackPoint {
+  t: string;
+  lat: number;
+  lon: number;
+  alt: number;
+}
+
+export interface SatelliteTrack {
+  name: string;
+  points: TrackPoint[];
+}
+
+/* ------------------------------------------------------------------ */
+/* 任务（Launchpad + 持久化）                                           */
+/* ------------------------------------------------------------------ */
+
+/** 任务生命周期状态 */
+export type TaskStatusCode = "draft" | "configuring" | "calculating" | "done" | "failed";
+
+/** 一份导入文件的引用（路径为空表示只在浏览器里解析过内容） */
+export interface TaskFileRef {
+  path: string | null;
+  fileName: string;
+  count: number;
+}
+
+/** 任务用到的五份输入文件 */
+export interface TaskFilePaths {
+  tle: TaskFileRef | null;
+  stations: TaskFileRef | null;
+  highPriority: TaskFileRef | null;
+  midPriority: TaskFileRef | null;
+  lowPriority: TaskFileRef | null;
+}
+
+/** 一个可持久化的观测任务（保存为 app_data/tasks/<id>.json） */
+export interface TaskConfig {
   id: string;
   name: string;
-  status: TaskStatus;
+  createdAt: string;
+  updatedAt: string;
+  status: TaskStatusCode;
+  filePaths: TaskFilePaths;
+  /** 观测时域 */
   startUtc: string;
   horizonHours: number;
+  /** 计算规模 */
+  calcOptions: CalcOptions;
+  /** 上次计算的结果库信息 */
+  dbPath: string | null;
+  totalWindows: number;
+  scheduledWindows: number;
+  lastRunAt: string | null;
 }
 
 export interface AdvancedConstraints {
@@ -165,18 +286,4 @@ export interface WindowDetail {
   maxElevDeg: number;
   breakdown: Record<ScoreKey, number>;
   curve: { t: number; elev: number }[];
-}
-
-/** 下发给 Python Sidecar 的规划参数（第三阶段接真实算法时使用） */
-export interface PlanRequest {
-  taskId: string;
-  taskName: string;
-  presetId: string;
-  windowCount: number;
-  totalSteps: number;
-  horizonHours: number;
-  constraints: AdvancedConstraints;
-  weights: Record<ScoreKey, number>;
-  stationCount: number;
-  satCount: number;
 }

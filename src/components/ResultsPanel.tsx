@@ -15,6 +15,7 @@ export function ResultsPanel() {
   const windowsList = useStore((state) => state.windowsList);
   const totalWindowsCount = useStore((state) => state.totalWindowsCount);
   const windowError = useStore((state) => state.windowError);
+  const windowMaxScore = useStore((state) => state.windowMaxScore);
   const selectedWindowId = useStore((state) => state.selectedWindowId);
   const selectWindow = useStore((state) => state.selectWindow);
 
@@ -43,7 +44,10 @@ export function ResultsPanel() {
         <span className="text-[12px] font-semibold tracking-[0.03em]">观测窗口</span>
         <span className="num text-[11px] text-faint">WINDOWS</span>
         <span className="flex-1" />
-        <span className="num whitespace-nowrap text-[11px] text-faint">已加载 {feed.loadedCount.toLocaleString("en-US")}</span>
+        <span className="num whitespace-nowrap text-[11px] text-faint">
+          已加载 {feed.loadedCount.toLocaleString("en-US")}
+          {windowMaxScore > 0 ? " · 满分 " + windowMaxScore.toFixed(1) : ""}
+        </span>
       </div>
 
       <div className="flex flex-none items-center gap-2 border-b border-line bg-panel px-3 py-[7px]">
@@ -91,6 +95,8 @@ export function ResultsPanel() {
         rows={windowsList}
         isLoading={feed.isLoading}
         hasMore={feed.hasMore}
+        maxScore={windowMaxScore}
+        dbMissing={feed.dbMissing}
         onLoadMore={feed.loadMore}
         selectedId={selectedWindowId}
         onSelect={selectWindow}

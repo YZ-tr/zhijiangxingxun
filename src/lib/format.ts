@@ -38,6 +38,35 @@ export function fmtDateTimeIso(iso: string): string {
   return Number.isNaN(ms) ? iso : fmtDateTime(ms);
 }
 
+/** 传给 Python 引擎的时间格式：YYYY-MM-DD HH:mm:ss（UTC） */
+export function toEngineTime(iso: string): string {
+  const date = new Date(iso);
+  return (
+    date.getUTCFullYear() +
+    "-" +
+    pad(date.getUTCMonth() + 1) +
+    "-" +
+    pad(date.getUTCDate()) +
+    " " +
+    pad(date.getUTCHours()) +
+    ":" +
+    pad(date.getUTCMinutes()) +
+    ":" +
+    pad(date.getUTCSeconds())
+  );
+}
+
+/** 解析 "YYYY-MM-DD HH:mm[:ss]"（按 UTC）或带 Z 的 ISO；失败返回 null */
+export function parseEngineTime(text: string): number | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const normalized = trimmed.replace(" ", "T");
+  const withZone = /Z$|[+-]\d{2}:?\d{2}$/.test(normalized) ? normalized : normalized + "Z";
+  const parsed = Date.parse(withZone);
+  if (Number.isNaN(parsed)) return null;
+  return parsed;
+}
+
 /** 甘特图横轴用：MM-DD HH:00 */
 export function fmtHour(ms: number): string {
   const date = new Date(ms);
@@ -52,8 +81,11 @@ export function fmtClock(ms: number): string {
 export function fmtDuration(seconds: number): string {
   const total = Math.round(seconds);
   if (total < 60) return total + " s";
-  const minutes = Math.floor(total / 60);
-  return minutes + "m" + pad(total % 60) + "s";
+  if (total >= 3600) {
+    // 地球静止轨道目标的可视窗口可达数小时
+    return Math.floor(total / 3600) + "h" + pad(Math.floor((total % 3600) / 60)) + "m";
+  }
+  return Math.floor(total / 60) + "m" + pad(total % 60) + "s";
 }
 
 export function fmtNumber(value: number): string {

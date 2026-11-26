@@ -1,15 +1,7 @@
-import type {
-  AdvancedConstraints,
-  AlertItem,
-  GroundStation,
-  LogEntry,
-  ScoreKey,
-  TaskPreset,
-  WeightProfile,
-} from "../types";
+import type { GroundStation, ScoreKey, TaskPreset, WeightProfile } from "../types";
 
 /** 规划时域起点：2026-11-25T00:00:00Z */
-export const EPOCH_UTC = Date.UTC(2026, 10, 25, 0, 0, 0);
+export const EPOCH_UTC = Date.UTC(2026, 7, 1, 0, 0, 0);
 
 export const SCORE_KEYS: ScoreKey[] = ["coverage", "frequency", "priority", "elevation"];
 
@@ -54,16 +46,6 @@ export function hashString(text: string): number {
   return hash >>> 0;
 }
 
-const BAR_PALETTE = ["#4fa3c0", "#5b9b93", "#7a8fa4", "#c8a45c", "#8f7f9e"];
-
-export function buildStations(fileIndex = 0): GroundStation[] {
-  return STATION_SEED.map((station, index) => ({
-    ...station,
-    id: "ST" + String(fileIndex * 10 + index + 1).padStart(2, "0"),
-    color: BAR_PALETTE[index % BAR_PALETTE.length],
-  }));
-}
-
 export const taskPresets: TaskPreset[] = [
   {
     id: "optical-std",
@@ -97,29 +79,3 @@ export const weightProfiles: WeightProfile[] = [
   { id: "priority", name: "高优先级目标优先", weights: { coverage: 20, frequency: 14, priority: 48, elevation: 18 } },
   { id: "elevation", name: "高仰角质量", weights: { coverage: 24, frequency: 20, priority: 20, elevation: 36 } },
 ];
-
-export const initialAlerts: AlertItem[] = [
-  {
-    id: "alr-seed-1",
-    level: "warn",
-    message: "3 颗目标 TLE 历元早于观测期 30 天，外推误差可能偏大",
-    atMs: EPOCH_UTC - 42 * 60 * 1000,
-  },
-  {
-    id: "alr-seed-2",
-    level: "info",
-    message: "喀什站 11-29 02:10–04:30 UTC 有设备维护窗口，已按不可用处理",
-    atMs: EPOCH_UTC - 12 * 60 * 1000,
-  },
-];
-
-export const initialLogs: LogEntry[] = [
-  { id: "log-1", atMs: EPOCH_UTC - 5 * 60 * 1000, level: "info", source: "store", message: "任务 CNSA-LEO-2407 已载入，时域 2026-11-25 → 2026-11-27 UTC" },
-  { id: "log-2", atMs: EPOCH_UTC - 4 * 60 * 1000, level: "info", source: "tle", message: "TLE 解析完成：轨道.txt（10,000 颗，含 4 条校验失败已跳过）" },
-  { id: "log-3", atMs: EPOCH_UTC - 3 * 60 * 1000, level: "info", source: "csv", message: "站址文件解析完成：站址.txt（10 个地面站，仰角 5°–85°）" },
-  { id: "log-4", atMs: EPOCH_UTC - 2 * 60 * 1000, level: "info", source: "api", message: "窗口库在线：总计 600,000 条，按页加载（pageSize = 100）" },
-];
-
-export function defaultConstraints(): AdvancedConstraints {
-  return { ...taskPresets[0].defaults };
-}

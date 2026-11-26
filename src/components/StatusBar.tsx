@@ -10,6 +10,7 @@ export function StatusBar() {
   const logs = useStore((state) => state.logs);
   const environment = useStore((state) => state.environment);
   const drawers = useStore((state) => state.drawers);
+  const dbInfo = useStore((state) => state.dbInfo);
   const setDrawer = useStore((state) => state.setDrawer);
 
   const percent = calc.total > 0 ? Math.min(100, Math.round((calc.current / calc.total) * 100)) : 0;
@@ -65,6 +66,10 @@ export function StatusBar() {
       </div>
 
       <div className="flex flex-none items-center gap-3">
+        <span className="num hidden items-center gap-1.5 whitespace-nowrap text-[11px] text-muted min-[1280px]:flex" title={dbInfo?.dbPath ?? "尚未生成结果库"}>
+          <i className="h-[5px] w-[5px] rounded-full" style={{ background: dbInfo ? "var(--color-ok)" : "var(--color-faint)" }} />
+          {dbInfo ? "结果库 " + fmtNumber(dbInfo.total) + " 条" : "无结果库"}
+        </span>
         <span className="flex items-center gap-1.5 whitespace-nowrap text-[11px] text-muted">
           <i
             className="h-[5px] w-[5px] rounded-full"

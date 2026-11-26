@@ -1,53 +1,28 @@
-import { useRef, useState, type DragEvent } from "react";
+import { useRef, useState, type DragEvent, type RefObject } from "react";
 import { ChevronDown, Settings2, Upload, X } from "lucide-react";
 import { useStore } from "../store/useStore";
-import type { GroundStation } from "../types";
 import { fmtNumber } from "../lib/format";
+import { importByContent } from "../lib/importFiles";
+import { savePriorityFile } from "../lib/backend";
+import { countPriorityEntries } from "../lib/importers";
+import type { PriorityLevel } from "../types";
 
-const STATION_COLORS = ["#4fa3c0", "#5b9b93", "#7a8fa4", "#c8a45c", "#8f7f9e"];
-
-/** 解析站址 CSV：列顺序 name,code,lat,lon,alt,min_elev；缺列时按默认值补齐 */
-export function parseStationCsv(text: string): GroundStation[] {
-  const lines = text
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-  if (lines.length === 0) return [];
-  const body = /name|station|站/i.test(lines[0]) && Number.isNaN(Number(lines[0].split(/[,\t]/)[2])) ? lines.slice(1) : lines;
-  const out: GroundStation[] = [];
-  body.forEach((line, index) => {
-    const cols = line.split(/[,\t;]/).map((cell) => cell.trim());
-    if (cols.length < 4) return;
-    const lat = Number(cols[2]);
-    const lon = Number(cols[3]);
-    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
-    const name = cols[0] || "ST" + index;
-    const code = (cols[1] || name.slice(0, 3)).toUpperCase().slice(0, 4);
-    const altM = Number(cols[4]);
-    const minElev = Number(cols[5]);
-    out.push({
-      id: "ST" + String(index + 1).padStart(2, "0"),
-      name,
-      code,
-      lat,
-      lon,
-      altM: Number.isFinite(altM) ? altM : 0,
-      minElevDeg: Number.isFinite(minElev) ? minElev : 10,
-      color: STATION_COLORS[index % STATION_COLORS.length],
-    });
-  });
-  return out;
-}
+const PRIORITY_META: Record<PriorityLevel, { label: string; points: number; color: string }> = {
+  high: { label: "高", points: 5, color: "#c8a45c" },
+  mid: { label: "中", points: 3, color: "#4fa3c0" },
+  low: { label: "低", points: 2, color: "#8694a1" },
+};
+const PRIORITY_LEVELS: PriorityLevel[] = ["high", "mid", "low"];
 
 type SourceCardProps = {
-  zone: "tle" | "csv";
+  zone: string;
   main: string;
   hint: string;
   fileName: string | null;
   loadedText: string;
   status: string;
   dragging: boolean;
-  onDragging: (zone: "tle" | "csv" | null) => void;
+  onDragging: (zone: string | null) => void;
   onPick: () => void;
   onDropFile: (file: File) => void;
   onClear: () => void;
@@ -88,7 +63,13 @@ function SourceCard({ zone, main, hint, fileName, loadedText, status, dragging, 
       </div>
 
       <div className="flex items-center gap-2">
-        <span className="dot h-[5px] w-[5px] flex-none rounded-full" style={{ background: status === "ready" ? "var(--color-ok)" : status === "error" ? "var(--color-danger)" : "var(--color-faint)" }} />
+        <span
+          className="h-[5px] w-[5px] flex-none rounded-full"
+          style={{
+            background:
+              status === "ready" ? "var(--color-ok)" : status === "error" ? "var(--color-danger)" : "var(--color-faint)",
+          }}
+        />
         <span className="num min-w-0 flex-1 truncate text-[11px] text-muted">
           {loadedText}
           {fileName ? <span className="text-faint"> · {fileName}</span> : null}
@@ -103,43 +84,58 @@ function SourceCard({ zone, main, hint, fileName, loadedText, status, dragging, 
   );
 }
 
-/** 左侧面板：数据源卡片 + 地面站清单 + 高级约束入口 */
+/** 左侧面板：数据源（TLE / 站址 / 窗口表）+ 地面站清单 + 高级约束入口 */
 export function LeftSidebar() {
   const satelliteSource = useStore((state) => state.satelliteSource);
   const stationSource = useStore((state) => state.stationSource);
   const stations = useStore((state) => state.stations);
   const constraints = useStore((state) => state.constraints);
-  const importTrajectory = useStore((state) => state.importTrajectory);
   const clearTrajectory = useStore((state) => state.clearTrajectory);
+  const currentTask = useStore((state) => state.currentTask);
+  const priorityFiles = {
+    high: currentTask?.filePaths.highPriority ?? null,
+    mid: currentTask?.filePaths.midPriority ?? null,
+    low: currentTask?.filePaths.lowPriority ?? null,
+  };
+  const setPriorityFile = useStore((state) => state.setPriorityFile);
+  const pushLog = useStore((state) => state.pushLog);
   const importStations = useStore((state) => state.importStations);
   const setDrawer = useStore((state) => state.setDrawer);
-  const pushAlert = useStore((state) => state.pushAlert);
 
-  const [dragging, setDragging] = useState<"tle" | "csv" | null>(null);
+  const [dragging, setDragging] = useState<string | null>(null);
   const tleInput = useRef<HTMLInputElement | null>(null);
   const csvInput = useRef<HTMLInputElement | null>(null);
+  const highPriorityInput = useRef<HTMLInputElement | null>(null);
+  const midPriorityInput = useRef<HTMLInputElement | null>(null);
+  const lowPriorityInput = useRef<HTMLInputElement | null>(null);
 
-  const handleTleFile = async (file: File) => {
-    const text = await file.text();
-    const lineCount = text.split(/\r?\n/).filter((line) => line.trim().startsWith("1 ")).length;
-    importTrajectory({
-      fileName: file.name,
-      count: lineCount,
-      message: lineCount > 0 ? "TLE · 两行根数 " + lineCount + " 组" : "未识别到 TLE 两行根数",
-    });
-    if (lineCount === 0) pushAlert("error", "TLE 解析失败：未找到以 1 / 2 开头的两行根数");
-    else pushAlert("info", "TLE 导入完成：" + lineCount + " 颗目标");
+  const priorityInputs: Record<PriorityLevel, RefObject<HTMLInputElement | null>> = {
+    high: highPriorityInput,
+    mid: midPriorityInput,
+    low: lowPriorityInput,
   };
 
-  const handleCsvFile = async (file: File) => {
-    const text = await file.text();
-    const parsed = parseStationCsv(text);
-    importStations({ fileName: file.name, stations: parsed, message: parsed.length > 0 ? "CSV · 解析 " + parsed.length + " 行" : "CSV 解析为空" });
-    if (parsed.length === 0) pushAlert("error", "站址 CSV 解析失败：至少需要 name,code,lat,lon 四列");
-    else pushAlert("info", "站址导入完成：" + parsed.length + " 个地面站");
+  const handlePriorityFile = async (level: PriorityLevel, file: File) => {
+    try {
+      const text = await file.text();
+      const count = countPriorityEntries(text);
+      const path = await savePriorityFile(level, text);
+      setPriorityFile(level, { fileName: file.name, path, count });
+      if (!path) {
+        pushLog("warn", "浏览器预览无法落盘：" + file.name + "（桌面端会写入应用数据目录）", "import");
+      }
+    } catch (error) {
+      pushLog("error", "优先级文件处理失败：" + String(error), "import");
+    }
   };
 
-  const minElevList = stations.map((station) => station.minElevDeg);
+  const pickText = async (file: File) => {
+    const text = await file.text();
+    await importByContent(file.name, text);
+  };
+
+  const minElev = stations.length > 0 ? Math.min(...stations.map((station) => station.minElevDeg)) : 0;
+  const maxElev = stations.length > 0 ? Math.max(...stations.map((station) => station.minElevDeg)) : 0;
 
   return (
     <aside className="flex w-[300px] flex-none flex-col border-r border-line-strong bg-panel">
@@ -160,17 +156,17 @@ export function LeftSidebar() {
           <SourceCard
             zone="tle"
             main="拖拽导入 TLE"
-            hint=".txt · 两行根数，10,000 颗"
+            hint=".txt · 两行根数"
             fileName={satelliteSource.fileName}
             loadedText={"已加载: " + fmtNumber(satelliteSource.count) + " 颗"}
             status={satelliteSource.status}
             dragging={dragging === "tle"}
             onDragging={setDragging}
             onPick={() => tleInput.current?.click()}
-            onDropFile={(file) => void handleTleFile(file)}
+            onDropFile={(file) => void pickText(file)}
             onClear={clearTrajectory}
           />
-          <p className="text-[11px] leading-relaxed text-faint">{satelliteSource.message ?? "尚未载入轨道数据"}</p>
+          <p className="text-[11px] leading-relaxed text-faint">{satelliteSource.message ?? "未导入时使用随引擎分发的 轨道.txt"}</p>
           <input
             ref={tleInput}
             type="file"
@@ -178,7 +174,7 @@ export function LeftSidebar() {
             className="hidden"
             onChange={(event) => {
               const file = event.target.files?.[0];
-              if (file) void handleTleFile(file);
+              if (file) void pickText(file);
               event.target.value = "";
             }}
           />
@@ -193,16 +189,16 @@ export function LeftSidebar() {
           </div>
           <SourceCard
             zone="csv"
-            main="导入 CSV"
-            hint="name,code,lat,lon,alt,min_elev"
+            main="导入站址文件"
+            hint="站址.txt / name,code,lat,lon"
             fileName={stationSource.fileName}
             loadedText={"已加载: " + stations.length + " 个地面站"}
             status={stationSource.status}
             dragging={dragging === "csv"}
             onDragging={setDragging}
             onPick={() => csvInput.current?.click()}
-            onDropFile={(file) => void handleCsvFile(file)}
-            onClear={() => importStations({ fileName: "站址.txt", stations, message: "已恢复为默认站址" })}
+            onDropFile={(file) => void pickText(file)}
+            onClear={() => importStations({ fileName: "站址.txt", message: "已恢复为结果库里的站址", count: stations.length })}
           />
           <input
             ref={csvInput}
@@ -211,10 +207,101 @@ export function LeftSidebar() {
             className="hidden"
             onChange={(event) => {
               const file = event.target.files?.[0];
-              if (file) void handleCsvFile(file);
+              if (file) void pickText(file);
               event.target.value = "";
             }}
           />
+        </section>
+
+        <section className="grid gap-2 border-b border-line px-3 py-3">
+          <div className="flex items-center gap-2">
+            <span className="text-[12px] font-semibold text-ink">优先级目标</span>
+            <span
+              className="tag-badge"
+              data-tone={PRIORITY_LEVELS.filter((level) => priorityFiles[level]).length > 0 ? "primary" : "warn"}
+            >
+              {PRIORITY_LEVELS.filter((level) => priorityFiles[level]).length}/3 已上传
+            </span>
+          </div>
+
+          {PRIORITY_LEVELS.map((level) => {
+            const meta = PRIORITY_META[level];
+            const file = priorityFiles[level];
+            return (
+              <div key={level} className="flex items-center gap-1.5">
+                <span
+                  className="flex h-[18px] w-[46px] flex-none items-center justify-center rounded-[2px] border text-[10px]"
+                  style={{ borderColor: meta.color + "88", color: meta.color }}
+                >
+                  {meta.label} {meta.points} 分
+                </span>
+                <button
+                  type="button"
+                  className="min-w-0 flex-1 truncate rounded-[2px] px-1 text-left text-[11px] text-ink-2 transition-colors hover:bg-raised hover:text-ink"
+                  title={file?.path ?? "点击选择文件，或直接把 .txt 拖进窗口"}
+                  onClick={() => priorityInputs[level].current?.click()}
+                >
+                  {file ? file.fileName : "点击选择 / 拖入"}
+                </button>
+                {file ? <span className="num flex-none text-[10px] text-faint">{file.count}</span> : null}
+                {file ? (
+                  <button
+                    type="button"
+                    className="icon-btn h-[20px] w-[20px]"
+                    aria-label={"清除" + meta.label + "优先级清单"}
+                    onClick={() => setPriorityFile(level, null)}
+                  >
+                    <X size={10} />
+                  </button>
+                ) : null}
+              </div>
+            );
+          })}
+
+          <p className="text-[11px] leading-relaxed text-faint">
+            逗号分隔的编目号；高 5 / 中 3 / 低 2 分。未上传的等级沿用随包清单。
+          </p>
+
+          {PRIORITY_LEVELS.map((level) => (
+            <input
+              key={level}
+              ref={priorityInputs[level]}
+              type="file"
+              accept=".txt,text/plain"
+              className="hidden"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                if (file) void handlePriorityFile(level, file);
+                event.target.value = "";
+              }}
+            />
+          ))}
+        </section>
+
+        <section className="border-b border-line">
+          <div className="flex h-[30px] items-center gap-2 px-3">
+            <span className="text-[11px] tracking-[0.06em] text-faint">地面站清单</span>
+            <span className="flex-1" />
+            <span className="num text-[11px] text-faint">
+              {stations.length > 0 ? "仰角下限 " + minElev + "° – " + maxElev + "°" : "尚未载入"}
+            </span>
+          </div>
+          {stations.length === 0 ? (
+            <p className="px-3 pb-3 text-[11px] leading-relaxed text-faint">结果库生成后会从 stations 表读取真实站址。</p>
+          ) : (
+            <ul className="pb-2">
+              {stations.map((station) => (
+                <li key={station.id} className="flex items-center gap-2 px-3 py-[5px] transition-colors hover:bg-raised">
+                  <span className="h-[6px] w-[6px] flex-none rounded-[1px]" style={{ background: station.color }} />
+                  <span className="min-w-0 flex-1 truncate text-[12px] text-ink-2">{station.name}</span>
+                  <span className="num text-[11px] text-faint">{station.code}</span>
+                  <span className="num w-[54px] text-right text-[11px] text-muted">{station.lat.toFixed(1)}°N</span>
+                  <span className="num w-[48px] text-right text-[11px] text-muted">{station.lon.toFixed(1)}°E</span>
+                  <span className="num w-[34px] text-right text-[11px] text-faint">{station.minElevDeg}°</span>
+                </li>
+              ))}
+            </ul>
+          )}
         </section>
 
         <section className="border-b border-line">
@@ -241,27 +328,6 @@ export function LeftSidebar() {
             </button>
           </div>
         </section>
-
-        <section className="border-b border-line">
-          <div className="flex h-[30px] items-center gap-2 px-3">
-            <span className="text-[11px] tracking-[0.06em] text-faint">地面站清单</span>
-            <span className="flex-1" />
-            <span className="num text-[11px] text-faint">仰角下限 {Math.min(...minElevList)}° – {Math.max(...minElevList)}°</span>
-          </div>
-          <ul className="pb-2">
-            {stations.map((station) => (
-              <li key={station.id} className="flex items-center gap-2 px-3 py-[5px] transition-colors hover:bg-raised">
-                <span className="h-[6px] w-[6px] flex-none rounded-[1px]" style={{ background: station.color }} />
-                <span className="min-w-0 flex-1 truncate text-[12px] text-ink-2">{station.name}</span>
-                <span className="num text-[11px] text-faint">{station.code}</span>
-                <span className="num w-[54px] text-right text-[11px] text-muted">{station.lat.toFixed(1)}°N</span>
-                <span className="num w-[48px] text-right text-[11px] text-muted">{station.lon.toFixed(1)}°E</span>
-                <span className="num w-[34px] text-right text-[11px] text-faint">{station.minElevDeg}°</span>
-              </li>
-            ))}
-          </ul>
-        </section>
-
       </div>
     </aside>
   );

@@ -11,6 +11,8 @@ type ResultTableProps = {
   rows: WindowData[];
   isLoading: boolean;
   hasMore: boolean;
+  maxScore: number;
+  dbMissing: boolean;
   onLoadMore: () => void;
   selectedId: string | null;
   onSelect: (id: string) => void;
@@ -21,7 +23,7 @@ type ResultTableProps = {
  * 只渲染可视区附近的行（overscan 12），行数增长到几万也不会掉帧；
  * 滚动接近底部时回调 onLoadMore，由 useWindowFeed 拉下一页。
  */
-export function ResultTable({ rows, isLoading, hasMore, onLoadMore, selectedId, onSelect }: ResultTableProps) {
+export function ResultTable({ rows, isLoading, hasMore, maxScore, dbMissing, onLoadMore, selectedId, onSelect }: ResultTableProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const virtualizer = useVirtualizer({
@@ -54,8 +56,12 @@ export function ResultTable({ rows, isLoading, hasMore, onLoadMore, selectedId, 
 
         {rows.length === 0 && !isLoading ? (
           <div className="flex h-full flex-col items-center justify-center gap-1 px-4 text-center">
-            <span className="text-[12px] text-ink-2">当前过滤条件下没有窗口</span>
-            <span className="text-[11px] text-faint">降低得分下限，或取消「仅看已排程」</span>
+            <span className="text-[12px] text-ink-2">{dbMissing ? "尚未生成结果库" : "当前过滤条件下没有窗口"}</span>
+            <span className="text-[11px] leading-relaxed text-faint">
+              {dbMissing
+                ? "在左侧导入 TLE / 站址 / 优先级清单后点「开始规划」，Python 会算可见窗口与排程并写入 SQLite"
+                : "降低得分下限，或取消「仅看已排程」"}
+            </span>
           </div>
         ) : null}
 
@@ -89,7 +95,10 @@ export function ResultTable({ rows, isLoading, hasMore, onLoadMore, selectedId, 
                   <span className="num truncate text-right text-[11px] text-muted">{fmtDuration(item.duration)}</span>
                   <span className="flex items-center justify-end gap-1">
                     <span className="hidden h-[3px] w-[12px] flex-none overflow-hidden rounded-[1px] bg-line-strong xl:block">
-                      <i className="block h-full bg-primary" style={{ width: Math.min(100, item.score) + "%" }} />
+                      <i
+                        className="block h-full bg-primary"
+                        style={{ width: Math.min(100, maxScore > 0 ? (item.score / maxScore) * 100 : 0) + "%" }}
+                      />
                     </span>
                     <b className={"num text-[11px] " + (selected ? "text-primary-hi" : "text-ink")}>{item.score.toFixed(1)}</b>
                   </span>
