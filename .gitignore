@@ -8,9 +8,19 @@ src-tauri/target
 src-tauri/gen/schemas
 *.tsbuildinfo
 
+# Python
+__pycache__/
+*.pyc
+sidecar/python/
+sidecar/**/runs/
+
 # 算法生成的中间数据（体积大，按算法重新计算即可，不入库）
 # 生成方式见 sidecar/README.md：search_all_stars.py --out windows_xxx.csv
 sidecar/**/windows_*.csv
+
+# 运行时产物 / 误建的目录
+*.db
+%TEMP%/
 
 # 打包产物
 *.exe
