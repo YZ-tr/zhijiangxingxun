@@ -1,19 +1,22 @@
 {
   "name": "satellite-observation-planner",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.0-beta.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "tauri_B": "tauri build"
   },
   "dependencies": {
     "@tanstack/react-virtual": "^3.14.28",
     "@tauri-apps/api": "^2.9.0",
+    "cesium": "^1.147.0",
     "echarts": "^6.1.0",
+    "echarts-for-react": "^3.1.0",
     "lucide-react": "^1.79.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
