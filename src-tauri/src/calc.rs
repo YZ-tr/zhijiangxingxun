@@ -1,8 +1,16 @@
-//! 计算编排：Rust 负责启动 Python Sidecar / 内置模拟，并通过 Tauri Event 把进度推给前端。
+//! 计算编排 + 结果库查询。
 //!
-//! 事件契约（与前端 src/lib/backend.ts 一一对应）：
-//!   calc-progress  { current, total, phase, elapsedMs, source }
-//!   calc-finished  { total, elapsedMs, windows, score, planPath }
+//! 链路：
+//!   前端「开始规划」-> invoke('start_real_calculation')
+//!     -> Rust 用 Command 拉起 Python（隐藏控制台）main_engine.py
+//!     -> Python 逐行 stdout 汇报 {"type":"progress"|"log"|"done"|"error"}
+//!     -> Rust 转成 Tauri Event：calc-progress / calc-log / calc-done / calc-error
+//!     -> Python 把 60 万条结果写进 results.db（SQLite + WAL）
+//!     -> 前端分页时 invoke('get_windows_paginated')，Rust 只读 SQLite 取一页
+//!
+//! 事件契约：
+//!   calc-progress  { current, total }
+//!   calc-done      { dbPath, total, scheduled, maxScore, elapsedMs }
 //!   calc-error     { message }
 //!   calc-log       { level, message, source }
 
@@ -11,13 +19,14 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::db::{self, DbInfo, GanttRow, OccupancyCell, StationRow, WindowFilters, WindowPage};
 use crate::sidecar;
 
 #[derive(Default)]
@@ -25,9 +34,10 @@ pub struct CalcState {
     pub running: Arc<AtomicBool>,
     pub cancelled: Arc<AtomicBool>,
     pub child: Arc<Mutex<Option<Child>>>,
+    /// Python 引擎产出的 results.db
+    pub db_path: Arc<Mutex<Option<PathBuf>>>,
 }
 
-/// calc-progress 事件载荷：只需 current / total，阶段与耗时由前端 Store 派生
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProgressPayload {
@@ -37,12 +47,12 @@ pub struct ProgressPayload {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FinishedPayload {
+pub struct DonePayload {
+    pub db_path: String,
     pub total: u32,
+    pub scheduled: u32,
+    pub max_score: f64,
     pub elapsed_ms: u64,
-    pub windows: u32,
-    pub score: f64,
-    pub plan_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -59,32 +69,6 @@ pub struct LogPayload {
     pub source: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Constraints {
-    pub min_elev_deg: f64,
-    pub dwell_s: f64,
-    pub guard_s: f64,
-    pub max_dwell_s: f64,
-    pub cooldown_hours: f64,
-    pub max_simultaneous: u32,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PlanRequest {
-    pub task_id: String,
-    pub task_name: String,
-    pub preset_id: String,
-    pub window_count: u32,
-    pub total_steps: u32,
-    pub horizon_hours: u32,
-    pub constraints: Constraints,
-    pub weights: serde_json::Value,
-    pub station_count: u32,
-    pub sat_count: u32,
-}
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvironmentInfo {
@@ -94,20 +78,49 @@ pub struct EnvironmentInfo {
     pub tauri: bool,
 }
 
-/// Sidecar 通过 stdout 输出的 JSON 行
+/// 前端下发的真实计算参数（全部可选，缺省走 --input_dir 自动发现）
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RealCalcOptions {
+    pub input_dir: Option<String>,
+    /// 结果库归属的任务 id（决定 app_data/results/<id>.db）
+    pub task_id: Option<String>,
+    /// 显式指定结果库路径（优先级高于 task_id）
+    pub out_db: Option<String>,
+    pub tle_path: Option<String>,
+    pub stations_path: Option<String>,
+    pub high_priority_path: Option<String>,
+    pub mid_priority_path: Option<String>,
+    pub low_priority_path: Option<String>,
+    pub start: Option<String>,
+    pub end: Option<String>,
+    pub step: Option<f64>,
+    pub max_sats: Option<i64>,
+    pub jobs: Option<i64>,
+    pub illum: Option<bool>,
+}
+
+/// Python 引擎的 stdout 协议
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
-enum WorkerMessage {
+enum EngineMessage {
     Progress {
         current: u32,
         total: u32,
-        /// 阶段文案：前端按进度自行派生，这里只保证解析兼容
-        #[serde(default, rename = "phase")]
-        _phase: String,
     },
-    Log { level: String, message: String },
-    Result { windows: u32, score: f64, out: Option<String> },
-    Error { message: String },
+    Log {
+        level: String,
+        message: String,
+    },
+    Done {
+        db_path: String,
+        total: u32,
+        scheduled: u32,
+        max_score: f64,
+    },
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -125,15 +138,13 @@ fn emit_progress(app: &AppHandle, current: u32, total: u32) {
     let _ = app.emit("calc-progress", ProgressPayload { current, total });
 }
 
-fn emit_finished(app: &AppHandle, total: u32, elapsed_ms: u64, windows: u32, score: f64, plan_path: Option<String>) {
+fn emit_log(app: &AppHandle, level: &str, message: &str, source: &str) {
     let _ = app.emit(
-        "calc-finished",
-        FinishedPayload {
-            total,
-            elapsed_ms,
-            windows,
-            score,
-            plan_path,
+        "calc-log",
+        LogPayload {
+            level: level.to_string(),
+            message: message.to_string(),
+            source: source.to_string(),
         },
     );
 }
@@ -147,134 +158,226 @@ fn emit_error(app: &AppHandle, message: &str) {
     );
 }
 
-fn emit_log(app: &AppHandle, level: &str, message: &str, source: &str) {
-    let _ = app.emit(
-        "calc-log",
-        LogPayload {
-            level: level.to_string(),
-            message: message.to_string(),
-            source: source.to_string(),
-        },
-    );
+fn app_data_dir(app: &AppHandle) -> PathBuf {
+    app.path()
+        .app_data_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("satellite-observer"))
+}
+
+/// 当前活动结果库：只认 CalcState.db_path（由前端 set_active_db 切换）。
+/// 新建任务时会被清空，因此不会读到别的任务的结果。
+fn resolve_db_path(state: &CalcState) -> Option<PathBuf> {
+    if let Ok(slot) = state.db_path.lock() {
+        if let Some(path) = slot.as_ref() {
+            if path.exists() {
+                return Some(path.clone());
+            }
+        }
+    }
+    None
+}
+
+fn require_db(state: &CalcState) -> Result<(PathBuf, rusqlite::Connection), String> {
+    let path = resolve_db_path(state)
+        .ok_or_else(|| "尚未生成结果库，请先在左侧导入数据并点击「开始规划」".to_string())?;
+    let connection = db::connect(&path)?;
+    Ok((path, connection))
 }
 
 #[tauri::command]
 pub fn probe_environment(app: AppHandle) -> EnvironmentInfo {
     EnvironmentInfo {
-        python_path: sidecar::python_launcher().map(|launcher| launcher.join(" ")),
-        sidecar_path: sidecar::script_path(&app).map(|path| path.to_string_lossy().to_string()),
+        python_path: sidecar::engine_python_for(&app).map(|launcher| launcher.join(" ")),
+        sidecar_path: sidecar::engine_script(&app).map(|path| path.to_string_lossy().to_string()),
         platform: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
         tauri: true,
     }
 }
 
-/// 开发期自检：每秒推送一次伪进度，专门用于验证 Event 通道
+/// 需求 3·任务 2：拉起 Python 引擎并逐行读取 stdout
 #[tauri::command]
-pub fn demo_progress(app: AppHandle, total: u32) -> Result<(), String> {
-    thread::spawn(move || {
-        let total = total.max(1);
-        for step in 1..=total {
-            thread::sleep(Duration::from_secs(1));
-            emit_progress(&app, step, total);
-        }
-        emit_finished(&app, total, total as u64 * 1000, 342, 8241.6, None);
-    });
-    Ok(())
-}
-
-/// 需求 2·任务 3：Mock 计算。
-/// 用 tauri::async_runtime::spawn 起异步任务，循环 100 次、每次 sleep 100 ms，
-/// 通过 calc-progress 事件把 current / total 推给前端（前端 useCalcProgress 监听）。
-#[tauri::command]
-pub fn start_mock_calculation(app: AppHandle, state: State<'_, CalcState>) -> Result<(), String> {
+pub fn start_real_calculation(
+    app: AppHandle,
+    state: State<'_, CalcState>,
+    options: RealCalcOptions,
+) -> Result<(), String> {
     if state.running.swap(true, Ordering::SeqCst) {
         return Err("已有计算任务在运行".to_string());
     }
     state.cancelled.store(false, Ordering::SeqCst);
-    if let Ok(mut slot) = state.child.lock() {
-        if let Some(child) = slot.as_mut() {
-            let _ = child.kill();
-        }
-        *slot = None;
+
+    let launcher = sidecar::engine_python_for(&app).ok_or_else(|| {
+        "未找到可用的 Python 解释器（需要带 numpy + skyfield，可设置 PLANNER_PYTHON 指定绝对路径）".to_string()
+    })?;
+    let script = sidecar::engine_script(&app)
+        .ok_or_else(|| "未找到 sidecar/main_engine.py".to_string())?;
+
+    let out_db = match options
+        .task_id
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        Some(task_id) => crate::tasks::results_db_path(&app, task_id)?,
+        None => match options.out_db.as_ref().filter(|value| !value.is_empty()) {
+            Some(path) => PathBuf::from(path),
+            None => db::default_db_path(&app_data_dir(&app)),
+        },
+    };
+    if let Some(parent) = out_db.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("创建结果目录失败：{error}"))?;
     }
 
-    let running = state.running.clone();
-    let cancelled = state.cancelled.clone();
-
-    tauri::async_runtime::spawn(async move {
-        const TOTAL: u32 = 100;
-        let started = Instant::now();
-        emit_log(&app, "info", "Mock 计算开始：100 步，每步 100 ms", "solver");
-        for current in 1..=TOTAL {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if cancelled.load(Ordering::SeqCst) {
-                emit_log(&app, "warn", "Mock 计算已被取消", "solver");
-                running.store(false, Ordering::SeqCst);
-                return;
-            }
-            emit_progress(&app, current, TOTAL);
-        }
-        emit_log(
-            &app,
-            "info",
-            &format!("Mock 计算完成：{}/{}，用时 {:.1}s", TOTAL, TOTAL, started.elapsed().as_secs_f64()),
-            "solver",
-        );
-        running.store(false, Ordering::SeqCst);
-    });
-
-    Ok(())
-}
-
-/// 开始规划：优先走 Python Sidecar，找不到解释器或脚本时回退到内置模拟
-#[tauri::command]
-pub fn start_planning(app: AppHandle, state: State<'_, CalcState>, request: PlanRequest) -> Result<(), String> {
-    if state.running.swap(true, Ordering::SeqCst) {
-        return Err("已有规划任务在运行".to_string());
+    let mut command = sidecar::build_command(&launcher, &script);
+    command.arg("--out_db").arg(&out_db);
+    if let Some(input_dir) = options.input_dir.as_ref().filter(|value| !value.is_empty()) {
+        command.arg("--input_dir").arg(input_dir);
     }
-    state.cancelled.store(false, Ordering::SeqCst);
+    if let Some(path) = options.tle_path.as_ref().filter(|value| !value.is_empty()) {
+        command.arg("--tle").arg(path);
+    }
+    if let Some(path) = options.stations_path.as_ref().filter(|value| !value.is_empty()) {
+        command.arg("--stations").arg(path);
+    }
+    if let Some(path) = options.high_priority_path.as_ref().filter(|value| !value.is_empty()) {
+        command.arg("--high-priority").arg(path);
+    }
+    if let Some(path) = options.mid_priority_path.as_ref().filter(|value| !value.is_empty()) {
+        command.arg("--mid-priority").arg(path);
+    }
+    if let Some(path) = options.low_priority_path.as_ref().filter(|value| !value.is_empty()) {
+        command.arg("--low-priority").arg(path);
+    }
+    if let Some(start) = options.start.as_ref().filter(|value| !value.is_empty()) {
+        command.arg("--start").arg(start);
+    }
+    if let Some(end) = options.end.as_ref().filter(|value| !value.is_empty()) {
+        command.arg("--end").arg(end);
+    }
+    if let Some(step) = options.step.filter(|value| *value > 0.0) {
+        command.arg("--step").arg(step.to_string());
+    }
+    if let Some(max_sats) = options.max_sats.filter(|value| *value > 0) {
+        command.arg("--max-sats").arg(max_sats.to_string());
+    }
+    if let Some(jobs) = options.jobs.filter(|value| *value >= 0) {
+        command.arg("--jobs").arg(jobs.to_string());
+    }
+    if options.illum == Some(false) {
+        command.arg("--no-illum");
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    emit_log(
+        &app,
+        "info",
+        &format!(
+            "启动 Python 引擎：{} {}（输出库 {}）",
+            launcher.join(" "),
+            script.to_string_lossy(),
+            out_db.to_string_lossy()
+        ),
+        "engine",
+    );
+
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("启动 Python 引擎失败：{error}"))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
     if let Ok(mut slot) = state.child.lock() {
-        *slot = None;
+        *slot = Some(child);
     }
 
     let running = state.running.clone();
     let cancelled = state.cancelled.clone();
     let child_slot = state.child.clone();
+    let db_slot = state.db_path.clone();
+    let app_handle = app.clone();
 
     thread::spawn(move || {
         let started = Instant::now();
-        emit_log(
-            &app,
-            "info",
-            &format!(
-                "收到规划请求：{}（{}）· 预设 {} · 时域 {} h · 窗口 {} · 站 {} · 星 {}",
-                request.task_name,
-                request.task_id,
-                request.preset_id,
-                request.horizon_hours,
-                request.window_count,
-                request.station_count,
-                request.sat_count
-            ),
-            "solver",
-        );
 
-        let mut outcome = SidecarOutcome::NotAvailable;
-        if let (Some(launcher), Some(script)) = (sidecar::python_launcher(), sidecar::script_path(&app)) {
-            emit_log(
-                &app,
-                "info",
-                &format!("启动 Sidecar：{} {}", launcher.join(" "), script.to_string_lossy()),
-                "solver",
-            );
-            outcome = run_sidecar(&app, &launcher, &script, &request, &cancelled, &child_slot, started);
-        } else {
-            emit_log(&app, "warn", "未检测到 Python 解释器或 planner_worker.py", "solver");
+        if let Some(stderr_pipe) = stderr {
+            let stderr_app = app_handle.clone();
+            thread::spawn(move || {
+                for line in BufReader::new(stderr_pipe).lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        emit_log(&stderr_app, "warn", trimmed, "engine");
+                    }
+                }
+            });
         }
 
-        if matches!(outcome, SidecarOutcome::NotAvailable) {
-            emit_log(&app, "warn", "改用 Rust 内置模拟进度（界面与通信链路照常验证）", "demo");
-            simulate(&app, &request, &cancelled, started);
+        let mut finished = false;
+        if let Some(pipe) = stdout {
+            let mut reader = BufReader::new(pipe);
+            let mut buffer: Vec<u8> = Vec::new();
+            loop {
+                buffer.clear();
+                match reader.read_until(b'\n', &mut buffer) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                let line = String::from_utf8_lossy(&buffer).trim().to_string();
+                if line.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<EngineMessage>(&line) {
+                    Ok(EngineMessage::Progress { current, total }) => {
+                        emit_progress(&app_handle, current, total);
+                    }
+                    Ok(EngineMessage::Log { level, message }) => {
+                        emit_log(&app_handle, &level, &message, "engine");
+                    }
+                    Ok(EngineMessage::Done {
+                        db_path,
+                        total,
+                        scheduled,
+                        max_score,
+                    }) => {
+                        if let Ok(mut slot) = db_slot.lock() {
+                            *slot = Some(PathBuf::from(&db_path));
+                        }
+                        finished = true;
+                        let _ = app_handle.emit(
+                            "calc-done",
+                            DonePayload {
+                                db_path,
+                                total,
+                                scheduled,
+                                max_score,
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                            },
+                        );
+                    }
+                    Ok(EngineMessage::Error { message }) => {
+                        emit_error(&app_handle, &message);
+                    }
+                    Err(_) => emit_log(&app_handle, "info", &line, "engine"),
+                }
+                if cancelled.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+        }
+
+        let exit_status = match child_slot.lock() {
+            Ok(mut slot) => slot.take().map(|mut child| child.wait()),
+            Err(_) => None,
+        };
+
+        if cancelled.load(Ordering::SeqCst) {
+            emit_log(&app_handle, "warn", "计算已按用户取消终止", "engine");
+        } else if !finished {
+            match exit_status {
+                Some(Ok(status)) => emit_error(
+                    &app_handle,
+                    &format!("引擎退出码 {}", status.code().unwrap_or(-1)),
+                ),
+                _ => emit_error(&app_handle, "引擎异常退出，请查看日志"),
+            }
         }
 
         running.store(false, Ordering::SeqCst);
@@ -295,16 +398,242 @@ pub fn cancel_planning(state: State<'_, CalcState>) -> Result<(), String> {
     Ok(())
 }
 
-/// 导出当前视图为 CSV，写到应用数据目录并返回绝对路径
+/// 需求 2 自检：Mock 计算，100 步 × 100 ms 推送进度
+#[tauri::command]
+pub fn start_mock_calculation(app: AppHandle, state: State<'_, CalcState>) -> Result<(), String> {
+    if state.running.swap(true, Ordering::SeqCst) {
+        return Err("已有计算任务在运行".to_string());
+    }
+    state.cancelled.store(false, Ordering::SeqCst);
+
+    let running = state.running.clone();
+    let cancelled = state.cancelled.clone();
+
+    tauri::async_runtime::spawn(async move {
+        const TOTAL: u32 = 100;
+        for current in 1..=TOTAL {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if cancelled.load(Ordering::SeqCst) {
+                emit_log(&app, "warn", "Mock 计算已被取消", "solver");
+                running.store(false, Ordering::SeqCst);
+                return;
+            }
+            emit_progress(&app, current, TOTAL);
+        }
+        emit_log(&app, "info", "Mock 计算完成：100 / 100", "solver");
+        running.store(false, Ordering::SeqCst);
+    });
+
+    Ok(())
+}
+
+/// 需求 1 自检：每秒一次伪进度（也可以在前端手动触发验证事件通道）
+#[tauri::command]
+pub fn demo_progress(app: AppHandle, total: u32) -> Result<(), String> {
+    thread::spawn(move || {
+        let total = total.max(1);
+        for step in 1..=total {
+            thread::sleep(Duration::from_secs(1));
+            emit_progress(&app, step, total);
+        }
+    });
+    Ok(())
+}
+
+/// 甘特图数据：按任务取已排程窗口（可按时间范围收窄、限条数）
+#[tauri::command]
+pub fn get_gantt_data(
+    app: AppHandle,
+    task_id: String,
+    from: Option<String>,
+    to: Option<String>,
+    limit: Option<i64>,
+) -> Result<Vec<GanttRow>, String> {
+    let path = crate::tasks::results_db_path(&app, &task_id)?;
+    let connection = db::connect(&path)?;
+    db::query_gantt(&connection, from.as_deref(), to.as_deref(), limit.unwrap_or(30_000))
+}
+
+/// 需求 3·任务 2：SQLite 分页查询（只读，LIMIT/OFFSET）
+/// 切换当前活动结果库：task_id 为空表示「没有结果库」（新建任务时用）
+#[tauri::command]
+pub fn set_active_db(
+    app: AppHandle,
+    state: State<'_, CalcState>,
+    task_id: Option<String>,
+) -> Result<bool, String> {
+    let mut slot = state.db_path.lock().map_err(|_| "结果库状态锁失败".to_string())?;
+    match task_id.as_deref().filter(|value| !value.is_empty()) {
+        Some(id) => {
+            let path = crate::tasks::results_db_path(&app, id)?;
+            if path.exists() {
+                *slot = Some(path);
+                Ok(true)
+            } else {
+                *slot = None;
+                Ok(false)
+            }
+        }
+        None => {
+            *slot = None;
+            Ok(false)
+        }
+    }
+}
+
+#[tauri::command]
+pub fn get_windows_paginated(
+    state: State<'_, CalcState>,
+    page: i64,
+    page_size: i64,
+    filters: WindowFilters,
+) -> Result<WindowPage, String> {
+    let (_path, connection) = require_db(&state)?;
+    db::query_windows(&connection, page, page_size, &filters)
+}
+
+#[tauri::command]
+pub fn get_occupancy(state: State<'_, CalcState>) -> Result<Vec<OccupancyCell>, String> {
+    let (_path, connection) = require_db(&state)?;
+    db::query_occupancy(&connection)
+}
+
+#[tauri::command]
+pub fn get_stations(state: State<'_, CalcState>) -> Result<Vec<StationRow>, String> {
+    let (_path, connection) = require_db(&state)?;
+    db::query_stations(&connection)
+}
+
+#[tauri::command]
+pub fn get_db_info(state: State<'_, CalcState>) -> Result<DbInfo, String> {
+    let (path, connection) = require_db(&state)?;
+    db::read_info(&connection, &path)
+}
+
+/// 单颗卫星的星下点轨迹（按需计算，绝不全量）：Python + Skyfield，一次只算一颗
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackPoint {
+    pub t: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub alt: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SatelliteTrack {
+    pub name: String,
+    pub points: Vec<TrackPoint>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TrackScriptOutput {
+    ok: bool,
+    name: Option<String>,
+    points: Option<Vec<TrackPoint>>,
+    error: Option<String>,
+}
+
+#[tauri::command]
+pub async fn get_satellite_trajectory(
+    app: AppHandle,
+    satellite_name: String,
+    start_time: String,
+    end_time: String,
+) -> Result<SatelliteTrack, String> {
+    let launcher = sidecar::engine_python_for(&app)
+        .ok_or_else(|| "未找到可用的 Python 环境（需要 numpy + skyfield）".to_string())?;
+    let script = sidecar::track_script(&app)
+        .ok_or_else(|| "未找到 sidecar/satellite_track.py".to_string())?;
+    let requested = satellite_name.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut command = sidecar::build_command(&launcher, &script);
+        command
+            .arg("--name")
+            .arg(&satellite_name)
+            .arg("--start")
+            .arg(&start_time)
+            .arg("--end")
+            .arg(&end_time)
+            .arg("--step")
+            .arg("60")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let output = command
+            .output()
+            .map_err(|error| format!("启动轨迹计算失败：{error}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let line = stdout
+            .lines()
+            .rev()
+            .find(|line| line.trim_start().starts_with('{'))
+            .unwrap_or("");
+        if line.is_empty() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "轨迹计算没有输出：{}",
+                stderr.chars().take(300).collect::<String>()
+            ));
+        }
+        let parsed: TrackScriptOutput =
+            serde_json::from_str(line).map_err(|error| format!("轨迹输出解析失败：{error}"))?;
+        if !parsed.ok {
+            return Err(parsed
+                .error
+                .unwrap_or_else(|| "轨迹计算失败".to_string()));
+        }
+        Ok(SatelliteTrack {
+            name: parsed.name.unwrap_or(requested),
+            points: parsed.points.unwrap_or_default(),
+        })
+    })
+    .await
+    .map_err(|error| format!("轨迹任务失败：{error}"))?
+}
+
+/// 导入优先级清单：把内容落到应用数据目录，返回真实路径（浏览器无该能力）
+#[tauri::command]
+pub fn save_priority_file(app: AppHandle, level: String, content: String) -> Result<String, String> {
+    let label = match level.as_str() {
+        "high" => "high",
+        "mid" => "mid",
+        "low" => "low",
+        _ => return Err("未知的优先级等级".to_string()),
+    };
+    if content.len() > 4 * 1024 * 1024 {
+        return Err("优先级文件过大（>4 MB）".to_string());
+    }
+    let dir = app_data_dir(&app).join("priority");
+    fs::create_dir_all(&dir).map_err(|error| format!("创建目录失败：{error}"))?;
+    let path = dir.join(format!("{label}.txt"));
+    fs::write(&path, content).map_err(|error| format!("写入失败：{error}"))?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// 导入用：把文本文件读成字符串（限制大小，避免把 TLE 大文件整个塞进内存）
+#[tauri::command]
+pub fn read_text_file(path: String, max_bytes: Option<u64>) -> Result<String, String> {
+    let limit = max_bytes.unwrap_or(8 * 1024 * 1024);
+    let metadata = fs::metadata(&path).map_err(|error| format!("读取文件失败：{error}"))?;
+    if metadata.len() > limit {
+        return Err(format!(
+            "文件过大（{:.1} MB），请先在外部拆分后再导入",
+            metadata.len() as f64 / 1024.0 / 1024.0
+        ));
+    }
+    let bytes = fs::read(&path).map_err(|error| format!("读取文件失败：{error}"))?;
+    Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
+/// 导出当前已加载的窗口为 CSV
 #[tauri::command]
 pub fn export_result(app: AppHandle, rows: Vec<ExportRow>) -> Result<String, String> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| error.to_string())?
-        .join("plans");
+    let dir = app_data_dir(&app).join("plans");
     fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    let path = dir.join(format!("schedule_{}.csv", unix_seconds()));
+    let path = dir.join(format!("schedule_{}.csv", now_millis()));
     let mut text = String::from("\u{feff}station,sat_id,start_utc,end_utc,dwell_s,points,score\n");
     for row in &rows {
         text.push_str(&format!(
@@ -316,177 +645,11 @@ pub fn export_result(app: AppHandle, rows: Vec<ExportRow>) -> Result<String, Str
     Ok(path.to_string_lossy().to_string())
 }
 
-enum SidecarOutcome {
-    NotAvailable,
-    Finished,
-    Aborted,
-}
-
-fn run_sidecar(
-    app: &AppHandle,
-    launcher: &[String],
-    script: &PathBuf,
-    request: &PlanRequest,
-    cancelled: &Arc<AtomicBool>,
-    child_slot: &Arc<Mutex<Option<Child>>>,
-    started: Instant,
-) -> SidecarOutcome {
-    let out_dir = std::env::temp_dir().join("satobs-plans");
-    if let Err(error) = fs::create_dir_all(&out_dir) {
-        emit_log(app, "warn", &format!("无法创建输出目录：{}", error), "solver");
-        return SidecarOutcome::NotAvailable;
-    }
-    let out_path = out_dir.join(format!("schedule_{}.csv", unix_seconds()));
-
-    let mut cmd = sidecar::build_command(launcher, script);
-    let weights = serde_json::to_string(&request.weights).unwrap_or_else(|_| "{}".to_string());
-    cmd.arg("--total")
-        .arg(request.total_steps.max(1).to_string())
-        .arg("--window-count")
-        .arg(request.window_count.to_string())
-        .arg("--station-count")
-        .arg(request.station_count.to_string())
-        .arg("--min-elev")
-        .arg(request.constraints.min_elev_deg.to_string())
-        .arg("--dwell")
-        .arg(request.constraints.dwell_s.to_string())
-        .arg("--max-dwell")
-        .arg(request.constraints.max_dwell_s.to_string())
-        .arg("--guard")
-        .arg(request.constraints.guard_s.to_string())
-        .arg("--cooldown")
-        .arg(request.constraints.cooldown_hours.to_string())
-        .arg("--max-simultaneous")
-        .arg(request.constraints.max_simultaneous.to_string())
-        .arg("--weights")
-        .arg(&weights)
-        .arg("--out")
-        .arg(&out_path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            emit_log(app, "warn", &format!("Sidecar 启动失败：{}", error), "solver");
-            return SidecarOutcome::NotAvailable;
-        }
-    };
-
-    let stdout = child.stdout.take();
-    if let Ok(mut slot) = child_slot.lock() {
-        *slot = Some(child);
-    }
-
-    let mut windows: Option<u32> = None;
-    let mut score: Option<f64> = None;
-    let mut plan_path: Option<String> = None;
-    let mut aborted = false;
-
-    if let Some(pipe) = stdout {
-        let mut reader = BufReader::new(pipe);
-        let mut buffer: Vec<u8> = Vec::new();
-        loop {
-            buffer.clear();
-            match reader.read_until(b'\n', &mut buffer) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(_) => break,
-            }
-            let line = String::from_utf8_lossy(&buffer).to_string();
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<WorkerMessage>(trimmed) {
-                Ok(WorkerMessage::Progress { current, total, .. }) => {
-                    emit_progress(app, current, total);
-                }
-                Ok(WorkerMessage::Log { level, message }) => {
-                    emit_log(app, &level, &message, "sidecar");
-                }
-                Ok(WorkerMessage::Result { windows: count, score: total_score, out }) => {
-                    windows = Some(count);
-                    score = Some(total_score);
-                    plan_path = out;
-                }
-                Ok(WorkerMessage::Error { message }) => {
-                    emit_error(app, &message);
-                    aborted = true;
-                }
-                Err(_) => {
-                    emit_log(app, "info", trimmed, "sidecar");
-                }
-            }
-            if cancelled.load(Ordering::SeqCst) {
-                aborted = true;
-                break;
-            }
-        }
-    }
-
-    let exit_status = match child_slot.lock() {
-        Ok(mut slot) => slot.take().map(|mut child| child.wait()),
-        Err(_) => None,
-    };
-
-    if cancelled.load(Ordering::SeqCst) {
-        emit_log(app, "warn", "Sidecar 已按用户取消终止", "solver");
-        return SidecarOutcome::Aborted;
-    }
-    if aborted {
-        return SidecarOutcome::Aborted;
-    }
-    match exit_status {
-        Some(Ok(status)) if !status.success() => {
-            emit_error(app, &format!("Sidecar 退出码 {}", status.code().unwrap_or(-1)));
-            return SidecarOutcome::Aborted;
-        }
-        _ => {}
-    }
-
-    let elapsed_ms = started.elapsed().as_millis() as u64;
-    let total = request.total_steps.max(1);
-    emit_finished(
-        app,
-        total,
-        elapsed_ms,
-        windows.unwrap_or((request.window_count / 36).max(1)),
-        score.unwrap_or(0.0),
-        plan_path,
-    );
-    SidecarOutcome::Finished
-}
-
-fn simulate(app: &AppHandle, request: &PlanRequest, cancelled: &Arc<AtomicBool>, started: Instant) {
-    let total = request.total_steps.max(1);
-    for step in 1..=total {
-        thread::sleep(Duration::from_secs(1));
-        if cancelled.load(Ordering::SeqCst) {
-            emit_log(app, "warn", "模拟进度已取消", "demo");
-            return;
-        }
-        emit_progress(app, step, total);
-    }
-    emit_finished(
-        app,
-        total,
-        started.elapsed().as_millis() as u64,
-        (request.window_count / 36).max(1),
-        8241.6,
-        None,
-    );
-}
-
-fn unix_seconds() -> u64 {
-    static START: OnceLock<u64> = OnceLock::new();
-    let base = *START.get_or_init(|| {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|value| value.as_secs())
-            .unwrap_or(0)
-    });
-    base
+fn now_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -495,78 +658,117 @@ mod tests {
 
     #[test]
     fn progress_payload_serializes_to_camel_case() {
-        let payload = ProgressPayload { current: 3, total: 100 };
+        let payload = ProgressPayload { current: 45, total: 100 };
         let json = serde_json::to_string(&payload).unwrap();
-        assert!(json.contains("\"current\":3"));
+        assert!(json.contains("\"current\":45"));
         assert!(json.contains("\"total\":100"));
     }
 
-    /// 端到端验证 Rust 能启动 Python Sidecar 并解析它的 JSON 行（没有 Python 时跳过）
     #[test]
-    fn sidecar_worker_speaks_protocol() {
-        let Some(launcher) = sidecar::python_launcher() else {
-            eprintln!("跳过：未找到 Python 解释器");
-            return;
-        };
-        let Some(script) = sidecar::dev_script_path() else {
-            eprintln!("跳过：未找到 sidecar/planner_worker.py");
-            return;
-        };
-
-        let out_path = std::env::temp_dir().join("satobs_protocol_test.csv");
-        let mut cmd = sidecar::build_command(&launcher, &script);
-        cmd.arg("--total")
-            .arg("3")
-            .arg("--window-count")
-            .arg("360")
-            .arg("--step-delay")
-            .arg("0")
-            .arg("--out")
-            .arg(&out_path)
-            .stdout(Stdio::piped());
-        let mut child = cmd.spawn().expect("Sidecar 应能启动");
-        let stdout = child.stdout.take().expect("应能拿到 stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut buffer: Vec<u8> = Vec::new();
-        let mut saw_progress = false;
-        let mut saw_result = false;
-        loop {
-            buffer.clear();
-            match reader.read_until(b'\n', &mut buffer) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(_) => break,
+    fn engine_protocol_lines_parse() {
+        let progress: EngineMessage =
+            serde_json::from_str("{\"type\":\"progress\",\"current\":10,\"total\":609764}").unwrap();
+        match progress {
+            EngineMessage::Progress { current, total } => {
+                assert_eq!(current, 10);
+                assert_eq!(total, 609764);
             }
-            let line = String::from_utf8_lossy(&buffer).trim().to_string();
-            if line.is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<WorkerMessage>(&line) {
-                Ok(WorkerMessage::Progress { .. }) => saw_progress = true,
-                Ok(WorkerMessage::Result { .. }) => saw_result = true,
-                Ok(_) => {}
-                Err(error) => panic!("无法解析的 Sidecar 输出行：{}（{}）", line, error),
-            }
+            _ => panic!("应为 progress"),
         }
-        let status = child.wait().expect("应能等待 Sidecar 结束");
-        assert!(status.success(), "Sidecar 退出码异常：{:?}", status);
-        assert!(saw_progress, "应收到 progress 行");
-        assert!(saw_result, "应收到 result 行");
-        assert!(out_path.exists(), "应生成计划 CSV");
-        let _ = std::fs::remove_file(&out_path);
+
+        let done: EngineMessage = serde_json::from_str(
+            "{\"type\":\"done\",\"db_path\":\"C:/x/results.db\",\"total\":609764,\"scheduled\":11582,\"max_score\":5.0}",
+        )
+        .unwrap();
+        match done {
+            EngineMessage::Done { total, scheduled, .. } => {
+                assert_eq!(total, 609764);
+                assert_eq!(scheduled, 11582);
+            }
+            _ => panic!("应为 done"),
+        }
     }
 
+    /// 端到端：真跑一次「窗口搜索 + 均衡排程 + 写库」，再用 rusqlite 分页读取
     #[test]
-    fn sidecar_message_parsing() {
-        let message: WorkerMessage =
-            serde_json::from_str("{\"type\":\"progress\",\"current\":5,\"total\":24,\"phase\":\"载入窗口表\"}")
-                .expect("progress 行应能解析");
-        match message {
-            WorkerMessage::Progress { current, total, .. } => {
-                assert_eq!(current, 5);
-                assert_eq!(total, 24);
-            }
-            _ => panic!("解析结果应为 Progress"),
+    fn engine_writes_sqlite_that_rust_can_page() {
+        let Some(launcher) = sidecar::engine_python() else {
+            eprintln!("跳过：未找到带 numpy/skyfield 的 Python");
+            return;
+        };
+        let Some(script) = sidecar::engine_script_path() else {
+            eprintln!("跳过：未找到 main_engine.py");
+            return;
+        };
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let input_dir = repo_root.join("final/final-codes");
+        if !input_dir.exists() {
+            eprintln!("跳过：没有 final/final-codes 数据目录");
+            return;
         }
+
+        let out_db = std::env::temp_dir().join("satobs_engine_test.db");
+        let _ = fs::remove_file(&out_db);
+        let mut command = sidecar::build_command(&launcher, &script);
+        command
+            .arg("--input_dir")
+            .arg(&input_dir)
+            .arg("--out_db")
+            .arg(&out_db)
+            .arg("--start")
+            .arg("2026-08-01 00:00:00")
+            .arg("--end")
+            .arg("2026-08-01 06:00:00")
+            .arg("--step")
+            .arg("60")
+            .arg("--max-sats")
+            .arg("20")
+            .arg("--jobs")
+            .arg("1")
+            .stdout(Stdio::piped());
+
+        let mut child = command.spawn().expect("引擎应能启动");
+        let stdout = child.stdout.take().expect("应能读取 stdout");
+        let mut saw_progress = false;
+        let mut saw_done = false;
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<EngineMessage>(trimmed) {
+                Ok(EngineMessage::Progress { .. }) => saw_progress = true,
+                Ok(EngineMessage::Done { .. }) => saw_done = true,
+                Ok(EngineMessage::Error { message }) => panic!("引擎报错：{message}"),
+                Ok(_) => {}
+                Err(_) => panic!("无法解析的输出行：{trimmed}"),
+            }
+        }
+        assert!(child.wait().expect("应能等待引擎退出").success());
+        assert!(saw_progress, "应收到 progress");
+        assert!(saw_done, "应收到 done");
+
+        let connection = db::connect(&out_db).expect("结果库应能打开");
+        let page = db::query_windows(&connection, 0, 100, &WindowFilters::default()).expect("分页查询应成功");
+        assert!(page.total > 0, "真实计算应产出窗口");
+        assert_eq!(page.data.len(), page.total.min(100) as usize);
+        assert!(page.max_score > 0.0);
+
+        let filtered = db::query_windows(
+            &connection,
+            0,
+            100,
+            &WindowFilters {
+                min_score: Some(page.max_score),
+                only_scheduled: None,
+            },
+        )
+        .expect("带过滤的分页应成功");
+        assert!(filtered.total <= page.total);
+
+        let stations = db::query_stations(&connection).expect("站址应能读取");
+        assert_eq!(stations.len(), 10);
+
+        let _ = fs::remove_file(&out_db);
     }
 }
