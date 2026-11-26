@@ -1,0 +1,608 @@
+#!/usr/bin/env python3
+"""观测窗口规划引擎 —— 真正跑算法，不读现成结果。
+
+流程：
+  1. 轨道（轨道.txt / 卫星轨道数据.xlsx）+ 站址（站址.txt）
+       -> search_all_stars.py：Skyfield 传播 + 仰角/黑夜/受照三约束 -> 可见窗口 CSV
+  2. 可见窗口 -> 均衡.py（optimize_schedule + improve_schedule）：覆盖优先 + 余量刷分 -> 排程计划 CSV
+  3. 两份结果 -> SQLite（windows / occupancy / stations / meta），前端只读分页
+
+stdout 协议（每行一个 JSON，UTF-8，立即 flush）：
+    {"type": "log",      "level": "info|warn|error", "message": "..."}
+    {"type": "progress", "current": 120000, "total": 609765}
+    {"type": "done",     "db_path": "...", "total": 609765, "scheduled": 11582, "max_score": 5.0}
+    {"type": "error",    "message": "..."}
+
+用法：
+    python main_engine.py --out_db results.db \
+        --start "2026-08-01 00:00:00" --end "2026-08-02 00:00:00" \
+        [--step 60] [--max-sats 50] [--jobs 0] [--no-illum] [--input_dir ...]
+
+缺少轨道/站址/算法脚本或依赖库时直接报错退出（error 行），不做任何降级。
+"""
+from __future__ import annotations
+
+import argparse
+import bisect
+import csv
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SEARCH_SCRIPT = "search_all_stars.py"
+PLANNER_SCRIPT = "均衡.py"
+
+# 三种优先级文件：算法按文件名读取，high=5 分 / mid=3 分 / low=2 分
+PRIORITY_FILES = {
+    "high": "高优先级目标.txt",
+    "mid": "中优先级目标.txt",
+    "low": "低优先级目标.txt",
+}
+PRIORITY_LABELS = {"high": "高", "mid": "中", "low": "低"}
+
+SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS stations (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, lon REAL NOT NULL, lat REAL NOT NULL, alt_m REAL NOT NULL DEFAULT 0
+    )""",
+    """CREATE TABLE IF NOT EXISTS windows (
+        id INTEGER PRIMARY KEY,
+        sat_id TEXT NOT NULL,
+        satellite TEXT NOT NULL,
+        station TEXT NOT NULL,
+        start_time TEXT NOT NULL,
+        duration INTEGER NOT NULL,
+        score REAL NOT NULL,
+        scheduled INTEGER NOT NULL DEFAULT 0
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_windows_score ON windows(score DESC, id)",
+    "CREATE INDEX IF NOT EXISTS idx_windows_start ON windows(start_time)",
+    "CREATE INDEX IF NOT EXISTS idx_windows_station ON windows(station)",
+    """CREATE TABLE IF NOT EXISTS occupancy (
+        station TEXT NOT NULL, hour_start TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0,
+        conflicts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (station, hour_start)
+    )""",
+]
+
+# 阶段 1 的输出行： "  目标    1234/10000  窗口  5678  用时 12.3s  预计剩余 80s"
+PROGRESS_TARGET = re.compile(r"目标\s+(\d+)\s*/\s*(\d+)")
+STAGE_WEIGHTS = {"search": (2.0, 60.0), "plan": (60.0, 88.0), "ingest": (88.0, 100.0)}
+
+
+def emit(**payload) -> None:
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def log(message: str, level: str = "info") -> None:
+    emit(type="log", level=level, message=message)
+
+
+def progress(current: int, total: int) -> None:
+    emit(type="progress", current=int(current), total=int(max(1, total)))
+
+
+def find_script(root: str, filename: str) -> str | None:
+    for current, _dirnames, filenames in os.walk(root):
+        if filename in filenames:
+            return os.path.join(current, filename)
+    return None
+
+
+def copy_scripts(root: str, work_dir: str) -> str:
+    """把算法脚本复制到本次运行的工作目录再执行。
+
+    安装目录（例如 Program Files）通常不可写，而 均衡.py 会往自己旁边写
+    _均衡中间_*.csv；直接跑安装目录里的脚本会在只读位置失败。复制到
+    runs/<时间戳>/scripts 后，中间文件落在工作目录里，随本次运行一起保留方便复核。
+    """
+    scripts_root = os.path.join(work_dir, "scripts")
+    for current, dirnames, filenames in os.walk(root):
+        dirnames[:] = [name for name in dirnames if name != "__pycache__"]
+        for filename in filenames:
+            if not filename.endswith(".py"):
+                continue
+            source = os.path.join(current, filename)
+            destination = os.path.join(scripts_root, os.path.relpath(source, root))
+            os.makedirs(os.path.dirname(destination), exist_ok=True)
+            shutil.copy2(source, destination)
+    return scripts_root
+
+
+def read_stations(path: str) -> list[dict]:
+    """站址：'1：经度, 纬度, 海拔'（经度可能 0–360，按 >180 折回）。"""
+    raw = open(path, "rb").read()
+    text = None
+    for encoding in ("utf-8-sig", "gbk"):
+        try:
+            text = raw.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        text = raw.decode("utf-8", errors="replace")
+
+    stations = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        head, _, tail = line.replace("：", ":").partition(":")
+        head = head.strip()
+        if not head.isdigit():
+            continue
+        parts = [item.strip() for item in tail.replace("，", ",").split(",")]
+        if len(parts) < 2:
+            continue
+        try:
+            lon = float(parts[0])
+            lat = float(parts[1])
+            alt = float(parts[2]) if len(parts) > 2 and parts[2] else 0.0
+        except ValueError:
+            continue
+        if lon > 180:
+            lon -= 360
+        stations.append({"id": head, "name": "STA-" + head.zfill(2), "lon": lon, "lat": lat, "alt_m": alt})
+    return stations
+
+
+def count_priority_entries(path: str) -> int:
+    """优先级文件是逗号/空格分隔的编目号，这里只统计条目数用于日志。"""
+    try:
+        raw = open(path, "rb").read().decode("utf-8-sig", errors="replace")
+    except OSError:
+        return 0
+    return len([token for token in re.split(r"[,\s]+", raw) if token.strip()])
+
+
+def prepare_data_dir(
+    base_dir: str,
+    tle_path: str | None,
+    stations_path: str | None,
+    priorities: dict[str, str | None],
+    work_dir: str,
+) -> str:
+    """导入的 TLE / 站址 / 优先级文件先复制进工作目录，再交给算法；没导入就用随引擎分发的那份。"""
+    if not tle_path and not stations_path and not any(priorities.values()):
+        return base_dir
+    target = os.path.join(work_dir, "data")
+    os.makedirs(target, exist_ok=True)
+    for name in os.listdir(base_dir):
+        source = os.path.join(base_dir, name)
+        destination = os.path.join(target, name)
+        if os.path.isfile(source):
+            shutil.copy2(source, destination)
+    if tle_path:
+        if not os.path.exists(tle_path):
+            raise FileNotFoundError("导入的 TLE 文件不存在：" + tle_path)
+        shutil.copy2(tle_path, os.path.join(target, "轨道.txt"))
+        log("使用导入的 TLE：%s" % tle_path)
+    if stations_path:
+        if not os.path.exists(stations_path):
+            raise FileNotFoundError("导入的站址文件不存在：" + stations_path)
+        shutil.copy2(stations_path, os.path.join(target, "站址.txt"))
+        log("使用导入的站址：%s" % stations_path)
+
+    for level, target_name in PRIORITY_FILES.items():
+        source_path = priorities.get(level)
+        if not source_path:
+            continue
+        if not os.path.exists(source_path):
+            raise FileNotFoundError("导入的%s优先级文件不存在：%s" % (PRIORITY_LABELS[level], source_path))
+        shutil.copy2(source_path, os.path.join(target, target_name))
+        log(
+            "使用导入的优先级文件（%s，%d 条）：%s"
+            % (PRIORITY_LABELS[level], count_priority_entries(source_path), source_path)
+        )
+    return target
+
+
+def stream_command(command: list[str], on_line) -> int:
+    """跑子进程并逐行回调；stdout/stderr 合并，UTF-8 输出。"""
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    proc = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        env=env,
+    )
+    assert proc.stdout is not None
+    for raw in proc.stdout:
+        on_line(raw.rstrip())
+    return proc.wait()
+
+
+def score_fraction(dwell_s: float) -> float:
+    if dwell_s <= 120.0:
+        return 0.6
+    if dwell_s >= 240.0:
+        return 1.0
+    return 0.6 + 0.4 * (dwell_s - 120.0) / 120.0
+
+
+def iso_utc(second_value: float) -> str:
+    return dt.datetime.fromtimestamp(second_value, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_utc(text: str) -> float:
+    text = text.strip().rstrip("Z")
+    moment = dt.datetime.fromisoformat(text) if "T" in text else dt.datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=dt.timezone.utc)
+    return moment.timestamp()
+
+
+def count_lines(path: str) -> int:
+    total = 0
+    with open(path, "rb") as handle:
+        while True:
+            block = handle.read(1024 * 1024)
+            if not block:
+                break
+            total += block.count(b"\n")
+    return total
+
+
+def open_db(path: str) -> sqlite3.Connection:
+    directory = os.path.dirname(os.path.abspath(path))
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    if os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    connection = sqlite3.connect(path)
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA synchronous=OFF")
+    connection.execute("PRAGMA cache_size=-64000")
+    for statement in SCHEMA:
+        connection.execute(statement)
+    return connection
+
+
+def ingest(connection: sqlite3.Connection, windows_csv: str, schedule_csv: str, stations: list[dict], args) -> dict:
+    """把两份真实产物写进 SQLite，并回填已排程标记与占用聚合。"""
+    total_rows = max(0, count_lines(windows_csv) - 1)
+    plan: dict[tuple[str, str], list[float]] = {}
+    with open(schedule_csv, encoding="utf-8-sig", newline="") as handle:
+        for row in csv.DictReader(handle):
+            key = (str(row.get("sat_id", "")).strip(), str(row.get("station", "")).strip())
+            try:
+                start = parse_utc(row.get("start_utc", ""))
+            except Exception:
+                continue
+            plan.setdefault(key, []).append(start)
+    for starts in plan.values():
+        starts.sort()
+
+    station_names = {item["id"]: item["name"] for item in stations}
+    if stations:
+        connection.executemany(
+            "INSERT OR REPLACE INTO stations(id, name, lon, lat, alt_m) VALUES(?,?,?,?,?)",
+            [(item["id"], item["name"], item["lon"], item["lat"], item["alt_m"]) for item in stations],
+        )
+
+    occupancy: dict[tuple[str, str], int] = {}
+    batch: list[tuple] = []
+    scheduled_windows = 0
+    max_score = 0.0
+    index = 0
+    last_report = 0
+    low, high = STAGE_WEIGHTS["ingest"]
+    progress(low, 100)
+
+    with open(windows_csv, encoding="utf-8-sig", newline="") as handle:
+        for row in csv.DictReader(handle):
+            index += 1
+            station_id = str(row.get("station", "")).strip()
+            station = station_names.get(station_id, "STA-" + station_id.zfill(2))
+            sat_id = str(row.get("sat_id", "")).strip()
+            satellite = (row.get("sat_name") or sat_id).strip()
+            try:
+                start_epoch = parse_utc(row.get("start_time", ""))
+                end_epoch = parse_utc(row.get("end_time", ""))
+            except Exception:
+                continue
+            duration = int(round(end_epoch - start_epoch))
+            if duration <= 0:
+                continue
+            try:
+                points = float(row.get("points") or 0.0)
+            except ValueError:
+                points = 0.0
+            score = round(points * score_fraction(min(duration, 240)), 3)
+            max_score = max(max_score, score)
+
+            scheduled = 0
+            starts = plan.get((sat_id, station_id))
+            if starts:
+                position = bisect.bisect_left(starts, start_epoch)
+                if position < len(starts) and starts[position] < end_epoch:
+                    scheduled = 1
+                    scheduled_windows += 1
+                    hour_start = iso_utc(start_epoch - (start_epoch % 3600))
+                    key = (station, hour_start)
+                    occupancy[key] = occupancy.get(key, 0) + 1
+
+            batch.append((index, sat_id, satellite, station, iso_utc(start_epoch), duration, score, scheduled))
+            if len(batch) >= args.batch_size:
+                connection.executemany(
+                    "INSERT OR REPLACE INTO windows(id, sat_id, satellite, station, start_time, duration, score, scheduled)"
+                    " VALUES(?,?,?,?,?,?,?,?)",
+                    batch,
+                )
+                batch.clear()
+            if index - last_report >= args.report_every:
+                last_report = index
+                progress(low + (high - low) * (index / max(1, total_rows)), 100)
+
+    if batch:
+        connection.executemany(
+            "INSERT OR REPLACE INTO windows(id, sat_id, satellite, station, start_time, duration, score, scheduled)"
+            " VALUES(?,?,?,?,?,?,?,?)",
+            batch,
+        )
+
+    if occupancy:
+        connection.executemany(
+            "INSERT OR REPLACE INTO occupancy(station, hour_start, count, conflicts) VALUES(?,?,?,?)",
+            [(station, hour, count, 0) for (station, hour), count in occupancy.items()],
+        )
+
+    return {
+        "total": index,
+        "scheduled": scheduled_windows,
+        "max_score": max_score,
+        "occupancy": len(occupancy),
+        "plan_rows": sum(len(starts) for starts in plan.values()),
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="观测窗口规划引擎（真实计算）")
+    parser.add_argument("--out_db", required=True)
+    parser.add_argument("--input_dir", default=None, help="算法与数据目录（默认 <脚本目录>/算法原始代码）")
+    parser.add_argument("--tle", default=None, help="导入的 TLE 文件（覆盖算法目录里的 轨道.txt）")
+    parser.add_argument("--stations", default=None, help="导入的站址文件（覆盖算法目录里的 站址.txt）")
+    parser.add_argument("--high-priority", default=None, help="导入的高优先级目标清单")
+    parser.add_argument("--mid-priority", default=None, help="导入的中优先级目标清单")
+    parser.add_argument("--low-priority", default=None, help="导入的低优先级目标清单")
+    parser.add_argument("--start", default="2026-08-01 00:00:00", help="观测起点 UTC")
+    parser.add_argument("--end", default="2026-08-02 00:00:00", help="观测终点 UTC")
+    parser.add_argument("--step", type=float, default=60.0, help="时间网格（秒），20=精度版，60=快速版")
+    parser.add_argument("--max-sats", type=int, default=0, help="只算前 N 颗（0=全部）")
+    parser.add_argument("--jobs", type=int, default=0, help="窗口搜索并行进程数（0=自动）")
+    parser.add_argument("--no-illum", action="store_true", help="关闭光照约束（更快，但不符合官方口径）")
+    parser.add_argument("--batch_size", type=int, default=5000)
+    parser.add_argument("--report_every", type=int, default=8000)
+    args = parser.parse_args()
+
+    started = time.perf_counter()
+    root = args.input_dir or os.path.join(HERE, "算法原始代码")
+    root = os.path.abspath(root)
+
+    try:
+        if not os.path.isdir(root):
+            raise FileNotFoundError("算法/数据目录不存在：" + root)
+
+        source_search = find_script(root, SEARCH_SCRIPT)
+        source_planner = find_script(root, PLANNER_SCRIPT)
+        if not source_search:
+            raise FileNotFoundError("找不到 " + SEARCH_SCRIPT + "（在 " + root + " 下递归查找）")
+        if not source_planner:
+            raise FileNotFoundError("找不到 " + PLANNER_SCRIPT)
+
+        stamp0 = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        work_dir0 = os.path.join(os.path.dirname(os.path.abspath(args.out_db)), "runs", stamp0)
+        os.makedirs(work_dir0, exist_ok=True)
+
+        scripts_root = copy_scripts(root, work_dir0)
+        search_script = find_script(scripts_root, SEARCH_SCRIPT)
+        planner_script = find_script(scripts_root, PLANNER_SCRIPT)
+        if not search_script or not planner_script:
+            raise RuntimeError("复制算法脚本失败：" + scripts_root)
+
+        priorities = {
+            "high": args.high_priority,
+            "mid": args.mid_priority,
+            "low": args.low_priority,
+        }
+        data_dir = prepare_data_dir(
+            os.path.dirname(source_search), args.tle, args.stations, priorities, work_dir0
+        )
+        stations_txt = os.path.join(data_dir, "站址.txt")
+        tle_txt = os.path.join(data_dir, "轨道.txt")
+        bsp = os.path.join(data_dir, "de421.bsp")
+        if not os.path.exists(stations_txt):
+            raise FileNotFoundError("缺少站址文件：" + stations_txt)
+        if not os.path.exists(tle_txt):
+            raise FileNotFoundError("缺少 TLE 文件：" + tle_txt)
+        if not args.no_illum and not os.path.exists(bsp):
+            raise FileNotFoundError("启用光照约束需要 de421.bsp：" + bsp)
+
+        # 依赖检查：直接在这里报清楚，而不是等子进程 ImportError
+        try:
+            import numpy  # noqa: F401
+            import skyfield  # noqa: F401
+        except Exception as error:
+            raise RuntimeError(
+                "当前 Python 缺少计算依赖（numpy/skyfield）：%s: %s（解释器 %s）"
+                % (type(error).__name__, error, sys.executable)
+            )
+
+        stations = read_stations(stations_txt)
+        if not stations:
+            raise RuntimeError("站址文件解析为空：" + stations_txt)
+
+        work_dir = work_dir0
+        windows_csv = os.path.join(work_dir, "windows.csv")
+        schedule_csv = os.path.join(work_dir, "schedule.csv")
+
+        log("Python 解释器：%s" % sys.executable)
+        log("算法目录：%s" % root)
+        log("本次运行脚本副本：%s" % scripts_root)
+        log("数据文件：%s" % data_dir)
+        log("观测时域：%s → %s UTC，网格 %.0f s%s" % (args.start, args.end, args.step, "" if args.no_illum else "，含光照约束"))
+        log("地面站：%d 个；目标：%s" % (len(stations), "全部" if args.max_sats <= 0 else "前 %d 颗" % args.max_sats))
+
+        # ---------- 阶段 1：可见窗口 ----------
+        search_cmd = [
+            sys.executable,
+            search_script,
+            "--data-dir",
+            data_dir,
+            "--start",
+            args.start,
+            "--end",
+            args.end,
+            "--step",
+            str(args.step),
+            "--min-dur",
+            "1",
+            "--edge-margin",
+            "0",
+            "--fast",
+            "--jobs",
+            str(args.jobs),
+            "--out",
+            windows_csv,
+        ]
+        if not args.no_illum:
+            search_cmd.append("--illum")
+        if args.max_sats > 0:
+            search_cmd += ["--max-sats", str(args.max_sats)]
+
+        log("阶段 1/3 计算可见窗口：%s" % " ".join(search_cmd[1:]))
+        progress(*STAGE_WEIGHTS["search"])
+        low, high = STAGE_WEIGHTS["search"]
+        state = {"total": 0, "done": 0}
+
+        def on_search(line: str) -> None:
+            if not line:
+                return
+            if line.startswith("  目标") or "预计剩余" in line or "预计耗时" in line:
+                match = PROGRESS_TARGET.search(line)
+                if match:
+                    state["done"] = int(match.group(1))
+                    state["total"] = int(match.group(2))
+                    progress(low + (high - low) * (state["done"] / max(1, state["total"])), 100)
+                    return
+            if line.startswith("  目标") or "窗口总数" in line or "覆盖目标" in line or "站窗口数" in line:
+                log(line.strip(), "info")
+                return
+            if "警告" in line or "出错" in line:
+                log(line.strip(), "warn")
+            elif any(key in line for key in ("Traceback", "Error", "Exception", "错误", "失败")):
+                log(line.strip(), "error")
+            elif line.strip().startswith(("目标数量", "测站数量", "优先级")):
+                log(line.strip(), "info")
+
+        search_code = stream_command(search_cmd, on_search)
+        if search_code != 0:
+            raise RuntimeError("窗口搜索失败，退出码 %d" % search_code)
+        if not os.path.exists(windows_csv) or count_lines(windows_csv) <= 1:
+            raise RuntimeError("窗口搜索没有产出任何窗口，请检查轨道/站址/时域")
+        window_rows = count_lines(windows_csv) - 1
+        log("阶段 1 完成：%s 条可见窗口" % f"{window_rows:,}")
+        progress(high, 100)
+
+        # ---------- 阶段 2：均衡排程 ----------
+        plan_cmd = [sys.executable, planner_script, "--windows", windows_csv, "--out", schedule_csv]
+        log("阶段 2/3 生成均衡排程：%s" % " ".join(plan_cmd[1:]))
+        low, high = STAGE_WEIGHTS["plan"]
+        progress(low, 100)
+        marks = {"[1/2]": 0.15, "[2/2]": 0.6, "阶段一": 0.3, "阶段二": 0.45, "阶段三": 0.55, "校验": 0.85, "输出": 0.95}
+        reached = {"value": 0.0}
+
+        def on_plan(line: str) -> None:
+            text = line.strip()
+            if not text:
+                return
+            for marker, ratio in marks.items():
+                if text.startswith(marker) or marker in text:
+                    if ratio > reached["value"]:
+                        reached["value"] = ratio
+                        progress(low + (high - low) * ratio, 100)
+                    break
+            if any(key in text for key in ("覆盖目标", "总得分", "任务", "再插入", "尾部加长", "完成", "写入", "输出")):
+                log(text, "info")
+            elif any(key in text for key in ("Traceback", "Error", "Exception", "错误", "失败")):
+                log(text, "error")
+
+        plan_code = stream_command(plan_cmd, on_plan)
+        if plan_code != 0:
+            raise RuntimeError("排程计算失败，退出码 %d" % plan_code)
+        if not os.path.exists(schedule_csv) or count_lines(schedule_csv) <= 1:
+            raise RuntimeError("排程计算没有产出计划行")
+        progress(high, 100)
+
+        # ---------- 阶段 3：写 SQLite ----------
+        log("阶段 3/3 写入结果库：%s" % args.out_db)
+        connection = open_db(args.out_db)
+        summary = ingest(connection, windows_csv, schedule_csv, stations, args)
+        meta = {
+            "total_windows": str(summary["total"]),
+            "scheduled_windows": str(summary["scheduled"]),
+            "max_score": str(summary["max_score"]),
+            "stations": str(len(stations)),
+            "source_windows": os.path.basename(windows_csv),
+            "source_schedule": os.path.basename(schedule_csv),
+            "runs_dir": work_dir,
+            "start": args.start,
+            "end": args.end,
+            "step": str(args.step),
+            "illum": "0" if args.no_illum else "1",
+            "generated_at": dt.datetime.now(tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "engine_seconds": "%.1f" % (time.perf_counter() - started),
+            "mode": "real",
+        }
+        connection.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)", list(meta.items()))
+        connection.commit()
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        connection.close()
+
+        progress(100, 100)
+        log(
+            "结果库已生成：%s（窗口 %s，已排程 %s，占用 %s，用时 %.1f s）"
+            % (args.out_db, f"{summary['total']:,}", f"{summary['scheduled']:,}", f"{summary['occupancy']:,}", time.perf_counter() - started)
+        )
+        log("中间产物：%s" % work_dir)
+        emit(
+            type="done",
+            db_path=os.path.abspath(args.out_db),
+            total=summary["total"],
+            scheduled=summary["scheduled"],
+            max_score=summary["max_score"],
+        )
+        return 0
+
+    except Exception as error:
+        import traceback
+
+        traceback.print_exc()
+        emit(type="error", message="%s: %s" % (type(error).__name__, error))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

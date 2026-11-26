@@ -602,6 +602,7 @@ def summarize_csv(path: str) -> None:
     print(f"各站窗口数 : {dict(sorted(st.items(), key=lambda kv: int(kv[0])))}")
     print(f"窗口时长   : 最短 {d.min():.1f}s  中位 {float(np.median(d)):.1f}s  最长 {d.max():.1f}s")
     print(f"总可用时长 : {d.sum() / 1e6:.2f} 百万秒")
+    lv_name = {"high": "高", "mid": "中", "low": "低"}
     print("分级覆盖   : " + "  ".join(f"{lv_name.get(k, k)}={v}" for k, v in sorted(lv.items())))
 
 
