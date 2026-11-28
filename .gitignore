@@ -14,6 +14,9 @@ __pycache__/
 sidecar/python/
 sidecar/**/runs/
 
+# 算法组交付的原始压缩包（解压后的源码已入库 sidecar/开运联合_均衡算法/）
+sidecar/*.zip
+
 # 算法生成的中间数据（体积大，按算法重新计算即可，不入库）
 # 生成方式见 sidecar/README.md：search_all_stars.py --out windows_xxx.csv
 sidecar/**/windows_*.csv
