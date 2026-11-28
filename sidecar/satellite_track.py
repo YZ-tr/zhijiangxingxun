@@ -43,6 +43,7 @@ def parse_utc(text: str) -> dt.datetime:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--name", required=True)
+    parser.add_argument("--cat", default="", help="TLE 编目号：优先按它匹配（同名卫星可能有多个）")
     parser.add_argument("--start", required=True)
     parser.add_argument("--end", required=True)
     parser.add_argument("--step", type=float, default=60.0)
@@ -70,12 +71,23 @@ def main() -> int:
     if not tles:
         return fail("TLE 解析为空：" + tle_path)
 
+    def norm_catalog(value: str) -> str:
+        return str(value).strip().upper().rstrip("U")
+
+    wanted_cat = norm_catalog(args.cat) if args.cat else ""
     wanted = args.name.strip().lower()
+
     chosen = None
-    for entry in tles:
-        if entry[1].strip().lower() == wanted:
-            chosen = entry
-            break
+    if wanted_cat:
+        for entry in tles:
+            if norm_catalog(entry[0]) == wanted_cat:
+                chosen = entry
+                break
+    if chosen is None:
+        for entry in tles:
+            if entry[1].strip().lower() == wanted:
+                chosen = entry
+                break
     if chosen is None:
         for entry in tles:
             name = entry[1].strip().lower()
@@ -103,7 +115,10 @@ def main() -> int:
         satellite = EarthSatellite(sas.sanitise(line1, number), sas.sanitise(line2, number), name, timescale)
         t0 = timescale.utc(start.year, start.month, start.day, start.hour, start.minute, start.second)
         t = timescale.tt_jd(t0.tt + np.arange(count) * delta / 86400.0)
-        subpoint = wgs84.subpoint(satellite.at(t))
+        geocentric = satellite.at(t)
+        subpoint = wgs84.subpoint(geocentric)
+        # GCRS（准惯性系）坐标，单位 km：切到惯性系视图时直接用它定位
+        inertial_km = np.asarray(geocentric.position.km)
         lats = np.asarray(subpoint.latitude.degrees)
         lons = np.asarray(subpoint.longitude.degrees)
         alts = np.asarray(subpoint.elevation.km)
@@ -118,6 +133,9 @@ def main() -> int:
                     "lat": round(float(lats[index]), 4),
                     "lon": round(lon - 360.0 if lon > 180.0 else lon, 4),
                     "alt": round(float(alts[index]), 1),
+                    "x": round(float(inertial_km[0][index]), 3),
+                    "y": round(float(inertial_km[1][index]), 3),
+                    "z": round(float(inertial_km[2][index]), 3),
                 }
             )
         print(json.dumps({"ok": True, "name": name, "points": points}, ensure_ascii=False))

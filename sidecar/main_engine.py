@@ -43,7 +43,13 @@ for _stream in (sys.stdout, sys.stderr):
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SEARCH_SCRIPT = "search_all_stars.py"
-PLANNER_SCRIPT = "均衡.py"
+# 三种排程策略各一个脚本（按 --algorithm 分派）
+PLANNER_SCRIPTS = {
+    "coverage": "覆盖优先.py",
+    "priority": "优先级优先.py",
+    "balanced": "均衡.py",
+}
+PLANNER_SCRIPT = PLANNER_SCRIPTS["balanced"]
 
 # 三种优先级文件：算法按文件名读取，high=5 分 / mid=3 分 / low=2 分
 PRIORITY_FILES = {
@@ -280,10 +286,90 @@ def open_db(path: str) -> sqlite3.Connection:
     return connection
 
 
+def enforce_constraints(
+    connection: sqlite3.Connection,
+    limit: int,
+    guard_s: int,
+    cooldown_s: int,
+) -> dict:
+    """按赛题口径过滤已排程窗口（得分从高到低贪心保留）：
+       · 同一地面站同一时刻最多 limit 颗；
+       · 同一地面站相邻观测间隔 ≥ guard_s；
+       · 同一卫星两次观测间隔 ≥ cooldown_s。
+    冲突的窗口置为未排程，返回统计。
+    """
+    rows = list(
+        connection.execute(
+            "SELECT id, sat_id, station, start_time, duration, score FROM windows WHERE scheduled = 1"
+        )
+    )
+    kept_station: dict[str, list[tuple[float, float]]] = {}
+    kept_sat: dict[str, list[float]] = {}
+    dropped: list[tuple[int]] = []
+    reason = {"overlap": 0, "gap": 0, "cooldown": 0}
+
+    for window_id, sat_id, station, start_text, duration, score in sorted(
+        rows, key=lambda item: (-item[5], item[3])
+    ):
+        try:
+            start = parse_utc(start_text)
+        except Exception:
+            continue
+        end = start + max(1, int(duration))
+
+        # 同站：并发数 + 30 s 间隔（等价于「与已保留区间至少隔 guard_s」）
+        intervals = kept_station.setdefault(station, [])
+        conflicts = [item for item in intervals if not (end + guard_s <= item[0] or start >= item[1] + guard_s)]
+        if len(conflicts) >= limit:
+            dropped.append((window_id,))
+            reason["gap" if conflicts and conflicts[0][1] + guard_s > start and conflicts[0][0] < end else "overlap"] += 1
+            continue
+
+        # 同星：48 h 冷却（跨站也算）
+        starts = kept_sat.setdefault(sat_id, [])
+        if any(abs(start - other) < cooldown_s for other in starts):
+            dropped.append((window_id,))
+            reason["cooldown"] += 1
+            continue
+
+        intervals.append((start, end))
+        starts.append(start)
+
+    if dropped:
+        connection.executemany("UPDATE windows SET scheduled = 0 WHERE id = ?", dropped)
+        connection.commit()
+    return {"dropped": len(dropped), **reason}
+
+
+def rebuild_occupancy(connection: sqlite3.Connection) -> int:
+    """按最终的已排程集合重算 (站, 小时) 占用聚合。"""
+    connection.execute("DELETE FROM occupancy")
+    counts: dict[tuple[str, str], int] = {}
+    for station, start_text, _duration in connection.execute(
+        "SELECT station, start_time, duration FROM windows WHERE scheduled = 1"
+    ):
+        try:
+            start = parse_utc(start_text)
+        except Exception:
+            continue
+        hour_start = iso_utc(start - (start % 3600))
+        key = (station, hour_start)
+        counts[key] = counts.get(key, 0) + 1
+    if counts:
+        connection.executemany(
+            "INSERT OR REPLACE INTO occupancy(station, hour_start, count, conflicts) VALUES(?,?,?,?)",
+            [(station, hour, count, 0) for (station, hour), count in counts.items()],
+        )
+    connection.commit()
+    return len(counts)
+
+
 def ingest(connection: sqlite3.Connection, windows_csv: str, schedule_csv: str, stations: list[dict], args) -> dict:
     """把两份真实产物写进 SQLite，并回填已排程标记与占用聚合。"""
     total_rows = max(0, count_lines(windows_csv) - 1)
     plan: dict[tuple[str, str], list[float]] = {}
+    # 新格式：带 window_start_utc 时，按「窗口起点」精确匹配，并采用裁剪后的观测区间
+    trimmed: dict[tuple[str, str, float], tuple[float, float]] = {}
     with open(schedule_csv, encoding="utf-8-sig", newline="") as handle:
         for row in csv.DictReader(handle):
             key = (str(row.get("sat_id", "")).strip(), str(row.get("station", "")).strip())
@@ -291,6 +377,17 @@ def ingest(connection: sqlite3.Connection, windows_csv: str, schedule_csv: str, 
                 start = parse_utc(row.get("start_utc", ""))
             except Exception:
                 continue
+            window_start_text = str(row.get("window_start_utc", "") or "").strip()
+            if window_start_text:
+                try:
+                    window_start = parse_utc(window_start_text)
+                except Exception:
+                    window_start = start
+                try:
+                    end = parse_utc(row.get("end_utc", ""))
+                except Exception:
+                    end = start
+                trimmed[(key[0], key[1], round(window_start, 3))] = (start, max(start, end))
             plan.setdefault(key, []).append(start)
     for starts in plan.values():
         starts.sort()
@@ -334,15 +431,30 @@ def ingest(connection: sqlite3.Connection, windows_csv: str, schedule_csv: str, 
             max_score = max(max_score, score)
 
             scheduled = 0
-            starts = plan.get((sat_id, station_id))
-            if starts:
-                position = bisect.bisect_left(starts, start_epoch)
-                if position < len(starts) and starts[position] < end_epoch:
-                    scheduled = 1
-                    scheduled_windows += 1
-                    hour_start = iso_utc(start_epoch - (start_epoch % 3600))
-                    key = (station, hour_start)
-                    occupancy[key] = occupancy.get(key, 0) + 1
+            obs_start = start_epoch
+            obs_end = end_epoch
+            matched = trimmed.get((sat_id, station_id, round(start_epoch, 3)))
+            if matched is not None:
+                # 新格式：planner 已经给出裁剪后的观测区间（必须落在本窗口内）
+                scheduled = 1
+                scheduled_windows += 1
+                obs_start = max(start_epoch, matched[0])
+                obs_end = min(end_epoch, matched[1])
+                if obs_end <= obs_start:
+                    obs_start, obs_end = start_epoch, end_epoch
+            else:
+                starts = plan.get((sat_id, station_id))
+                if starts:
+                    position = bisect.bisect_left(starts, start_epoch)
+                    if position < len(starts) and starts[position] < end_epoch:
+                        scheduled = 1
+                        scheduled_windows += 1
+            if scheduled:
+                # 单次观测只保留前 max_obs_seconds 秒（赛题 240 s 封顶；避免一个 GEO 窗口把站占死）
+                if args.max_obs_seconds > 0:
+                    obs_end = min(obs_end, obs_start + int(args.max_obs_seconds))
+                duration = int(round(obs_end - obs_start))
+                start_epoch = obs_start
 
             batch.append((index, sat_id, satellite, station, iso_utc(start_epoch), duration, score, scheduled))
             if len(batch) >= args.batch_size:
@@ -363,17 +475,26 @@ def ingest(connection: sqlite3.Connection, windows_csv: str, schedule_csv: str, 
             batch,
         )
 
-    if occupancy:
-        connection.executemany(
-            "INSERT OR REPLACE INTO occupancy(station, hour_start, count, conflicts) VALUES(?,?,?,?)",
-            [(station, hour, count, 0) for (station, hour), count in occupancy.items()],
+    # 赛题口径过滤：同站并发 / 30 s 间隔 / 48 h 冷却
+    filtered = enforce_constraints(
+        connection,
+        args.max_per_station,
+        args.guard_s,
+        int(args.cooldown_hours * 3600),
+    )
+    if filtered["dropped"]:
+        log(
+            "约束过滤：剔除 %d 条（并发/间隔 %d，冷却 %d）"
+            % (filtered["dropped"], filtered["overlap"] + filtered["gap"], filtered["cooldown"])
         )
+    scheduled_windows = max(0, scheduled_windows - filtered["dropped"])
+    occupancy_rows = rebuild_occupancy(connection)
 
     return {
         "total": index,
         "scheduled": scheduled_windows,
         "max_score": max_score,
-        "occupancy": len(occupancy),
+        "occupancy": occupancy_rows,
         "plan_rows": sum(len(starts) for starts in plan.values()),
     }
 
@@ -393,6 +514,36 @@ def main() -> int:
     parser.add_argument("--max-sats", type=int, default=0, help="只算前 N 颗（0=全部）")
     parser.add_argument("--jobs", type=int, default=0, help="窗口搜索并行进程数（0=自动）")
     parser.add_argument("--no-illum", action="store_true", help="关闭光照约束（更快，但不符合官方口径）")
+    parser.add_argument(
+        "--max-per-station",
+        type=int,
+        default=1,
+        help="同一地面站同一时刻最多观测几颗（1=同一时刻只观测一颗，默认）",
+    )
+    parser.add_argument(
+        "--guard-s",
+        type=int,
+        default=30,
+        help="同一地面站相邻观测的最小间隔（秒，赛题默认 30）",
+    )
+    parser.add_argument(
+        "--cooldown-hours",
+        type=float,
+        default=48.0,
+        help="同一卫星两次观测的最小间隔（小时，赛题默认 48）",
+    )
+    parser.add_argument(
+        "--max-obs-seconds",
+        type=int,
+        default=240,
+        help="单次观测最长保留秒数（默认 240，按满分计）",
+    )
+    parser.add_argument(
+        "--algorithm",
+        default="balanced",
+        choices=sorted(PLANNER_SCRIPTS),
+        help="排程策略：coverage=覆盖率优先 / priority=优先级优先 / balanced=均衡（默认）",
+    )
     parser.add_argument("--batch_size", type=int, default=5000)
     parser.add_argument("--report_every", type=int, default=8000)
     args = parser.parse_args()
@@ -406,11 +557,18 @@ def main() -> int:
             raise FileNotFoundError("算法/数据目录不存在：" + root)
 
         source_search = find_script(root, SEARCH_SCRIPT)
-        source_planner = find_script(root, PLANNER_SCRIPT)
         if not source_search:
             raise FileNotFoundError("找不到 " + SEARCH_SCRIPT + "（在 " + root + " 下递归查找）")
+
+        planner_name = PLANNER_SCRIPTS.get(args.algorithm, PLANNER_SCRIPT)
+        source_planner = find_script(root, planner_name)
+        if not source_planner and planner_name != PLANNER_SCRIPT:
+            log("未找到策略脚本 %s，回退到 %s" % (planner_name, PLANNER_SCRIPT), "warn")
+            planner_name = PLANNER_SCRIPT
+            args.algorithm = "balanced"
+            source_planner = find_script(root, planner_name)
         if not source_planner:
-            raise FileNotFoundError("找不到 " + PLANNER_SCRIPT)
+            raise FileNotFoundError("找不到排程脚本 " + planner_name)
 
         stamp0 = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
         work_dir0 = os.path.join(os.path.dirname(os.path.abspath(args.out_db)), "runs", stamp0)
@@ -463,6 +621,7 @@ def main() -> int:
         log("本次运行脚本副本：%s" % scripts_root)
         log("数据文件：%s" % data_dir)
         log("观测时域：%s → %s UTC，网格 %.0f s%s" % (args.start, args.end, args.step, "" if args.no_illum else "，含光照约束"))
+        log("排程策略：%s（%s）" % (args.algorithm, planner_name))
         log("地面站：%d 个；目标：%s" % (len(stations), "全部" if args.max_sats <= 0 else "前 %d 颗" % args.max_sats))
 
         # ---------- 阶段 1：可见窗口 ----------
@@ -510,6 +669,11 @@ def main() -> int:
             if line.startswith("  目标") or "窗口总数" in line or "覆盖目标" in line or "站窗口数" in line:
                 log(line.strip(), "info")
                 return
+            if "传播失败" in line:
+                # 汇总行，常见是 "传播失败 : 0 颗"，不是错误
+                if "0 颗" not in line:
+                    log(line.strip(), "warn")
+                return
             if "警告" in line or "出错" in line:
                 log(line.strip(), "warn")
             elif any(key in line for key in ("Traceback", "Error", "Exception", "错误", "失败")):
@@ -528,16 +692,20 @@ def main() -> int:
 
         # ---------- 阶段 2：均衡排程 ----------
         plan_cmd = [sys.executable, planner_script, "--windows", windows_csv, "--out", schedule_csv]
-        log("阶段 2/3 生成均衡排程：%s" % " ".join(plan_cmd[1:]))
+        log("阶段 2/3 生成排程（策略 %s，脚本 %s）：%s" % (args.algorithm, planner_name, " ".join(plan_cmd[1:])))
         low, high = STAGE_WEIGHTS["plan"]
         progress(low, 100)
         marks = {"[1/2]": 0.15, "[2/2]": 0.6, "阶段一": 0.3, "阶段二": 0.45, "阶段三": 0.55, "校验": 0.85, "输出": 0.95}
+        recent_plan: list[str] = []
         reached = {"value": 0.0}
 
         def on_plan(line: str) -> None:
             text = line.strip()
             if not text:
                 return
+            recent_plan.append(text)
+            if len(recent_plan) > 8:
+                recent_plan.pop(0)
             for marker, ratio in marks.items():
                 if text.startswith(marker) or marker in text:
                     if ratio > reached["value"]:
@@ -546,12 +714,17 @@ def main() -> int:
                     break
             if any(key in text for key in ("覆盖目标", "总得分", "任务", "再插入", "尾部加长", "完成", "写入", "输出")):
                 log(text, "info")
+            elif any(key in text for key in ("校验", "违规", "越界", "警告")):
+                log(text, "warn")
             elif any(key in text for key in ("Traceback", "Error", "Exception", "错误", "失败")):
                 log(text, "error")
 
         plan_code = stream_command(plan_cmd, on_plan)
         if plan_code != 0:
-            raise RuntimeError("排程计算失败，退出码 %d" % plan_code)
+            detail = " | ".join(recent_plan[-4:])[:600]
+            raise RuntimeError(
+                "排程计算失败，退出码 %d%s" % (plan_code, ("；最近输出：" + detail) if detail else "")
+            )
         if not os.path.exists(schedule_csv) or count_lines(schedule_csv) <= 1:
             raise RuntimeError("排程计算没有产出计划行")
         progress(high, 100)
@@ -567,6 +740,8 @@ def main() -> int:
             "stations": str(len(stations)),
             "source_windows": os.path.basename(windows_csv),
             "source_schedule": os.path.basename(schedule_csv),
+            "algorithm": args.algorithm,
+            "planner_script": planner_name,
             "runs_dir": work_dir,
             "start": args.start,
             "end": args.end,
