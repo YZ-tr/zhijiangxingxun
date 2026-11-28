@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   DbInfo,
+  ExportReport,
   GanttRow,
   PriorityLevel,
   SatelliteTrack,
@@ -49,10 +50,16 @@ export async function fetchGanttData(taskId: string): Promise<GanttRow[]> {
 }
 
 /** 单星轨迹：点选某条窗口时才调用，一次只算一颗 */
-export async function fetchSatelliteTrajectory(satelliteName: string, startIso: string, endIso: string): Promise<SatelliteTrack> {
+export async function fetchSatelliteTrajectory(
+  satelliteName: string,
+  satCatalogId: string,
+  startIso: string,
+  endIso: string,
+): Promise<SatelliteTrack> {
   if (isTauriRuntime) {
     return invoke<SatelliteTrack>("get_satellite_trajectory", {
       satelliteName,
+      satCatalogId,
       startTime: tauriTime(startIso),
       endTime: tauriTime(endIso),
     });
@@ -251,6 +258,14 @@ export function toExportRows(windows: WindowData[]): ExportRow[] {
       score: Number(window.score.toFixed(3)),
     };
   });
+}
+
+/** 导出赛题格式的提交 JSON（按任务全量），并返回校验报告 */
+export async function exportSubmission(taskId: string): Promise<ExportReport> {
+  if (!isTauriRuntime) {
+    throw new Error("浏览器预览不能导出提交文件，请在桌面端操作");
+  }
+  return invoke<ExportReport>("export_submission", { taskId });
 }
 
 export async function exportWindows(windows: WindowData[]): Promise<string | null> {

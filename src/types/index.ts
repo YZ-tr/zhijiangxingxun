@@ -12,6 +12,8 @@
 /** 一行观测窗口：只包含列表展示所需的最小字段（需求 2·任务 1） */
 export interface WindowData {
   id: string;
+  /** TLE 编目号（同名卫星可能有多颗，3D 轨迹按它取） */
+  satId: string;
   satellite: string;
   station: string;
   /** ISO 8601 UTC 字符串，如 2026-11-25T00:12:00.000Z */
@@ -79,15 +81,30 @@ export interface RealCalcOptions {
   end?: string | null;
   step?: number | null;
   maxSats?: number | null;
+  /** 同一地面站同一时刻最多观测几颗（竞赛口径：1） */
+  maxPerStation?: number | null;
+  /** 同站相邻观测最小间隔（秒） */
+  guardS?: number | null;
+  /** 同星冷却（小时） */
+  cooldownHours?: number | null;
+  /** 单次观测最长保留秒数 */
+  maxObsSeconds?: number | null;
+  /** 排程策略 */
+  algorithm?: PlanAlgorithm;
   jobs?: number | null;
   illum?: boolean | null;
 }
 
 /** 计算规模（高级约束抽屉里可调） */
+/** 三种排程策略 */
+export type PlanAlgorithm = "coverage" | "priority" | "balanced";
+
 export interface CalcOptions {
   stepSeconds: number;
   maxSats: number;
   illum: boolean;
+  /** 排程策略（coverage 覆盖率优先 / priority 优先级优先 / balanced 均衡） */
+  algorithm: PlanAlgorithm;
 }
 
 /** calc-done 事件载荷 */
@@ -116,6 +133,8 @@ export interface OccupancyCell {
 export interface GanttRow {
   id: number;
   station: string;
+  satellite: string;
+  satId: string;
   startTime: string;
   duration: number;
   score: number;
@@ -127,11 +146,30 @@ export interface TrackPoint {
   lat: number;
   lon: number;
   alt: number;
+  /** GCRS（准惯性系）坐标，单位 km —— 惯性系视图直接使用 */
+  x?: number;
+  y?: number;
+  z?: number;
 }
 
 export interface SatelliteTrack {
   name: string;
   points: TrackPoint[];
+}
+
+/** 提交文件导出结果（含赛题口径校验） */
+export interface ExportReport {
+  path: string;
+  observations: number;
+  satellites: number;
+  sites: number;
+  baseScore: number;
+  errorRate: number;
+  estimatedScore: number;
+  errorCount: number;
+  warningCount: number;
+  errors: string[];
+  warnings: string[];
 }
 
 /* ------------------------------------------------------------------ */
@@ -239,6 +277,9 @@ export interface LogEntry {
   source: string;
   message: string;
 }
+
+/** 3D 场景坐标系：地固系（ECEF）/ 惯性系（TEME，地心为原点） */
+export type SceneFrame = "ecef" | "eci";
 
 export interface SceneLayers {
   orbit: boolean;

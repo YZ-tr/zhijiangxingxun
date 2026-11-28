@@ -52,7 +52,7 @@ export function ConstraintDrawer() {
   const task = useStore((state) => state.currentTask);
   const setTaskWindow = useStore((state) => state.setTaskWindow);
 
-  const calcOptions = task?.calcOptions ?? { stepSeconds: 60, maxSats: 0, illum: true };
+  const calcOptions = task?.calcOptions ?? { stepSeconds: 60, maxSats: 0, illum: true, algorithm: "balanced" as const };
   const [startDraft, setStartDraft] = useState(() => (task ? toEngineTime(task.startUtc).slice(0, 16) : ""));
   const [startError, setStartError] = useState<string | null>(null);
 
@@ -193,6 +193,39 @@ export function ConstraintDrawer() {
             />
             启用光照约束（测站黑夜 + 目标受照）
           </label>
+
+          <div className="mt-3 border-t border-line pt-3">
+            <div className="mb-1.5 flex items-center gap-1.5">
+              <span className="text-[11px] tracking-[0.06em] text-faint">排程策略</span>
+              <span className="num ml-auto text-[10px] text-faint">对应算法脚本</span>
+            </div>
+            <div className="flex overflow-hidden rounded-tool border border-line-strong" role="group" aria-label="排程策略">
+              {([
+                { id: "coverage", label: "覆盖率优先", file: "覆盖优先.py" },
+                { id: "priority", label: "优先级优先", file: "优先级优先.py" },
+                { id: "balanced", label: "均衡", file: "均衡.py" },
+              ] as const).map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  title={"使用 " + option.file}
+                  aria-pressed={calcOptions.algorithm === option.id}
+                  onClick={() => setCalcOptions({ algorithm: option.id })}
+                  className={
+                    "h-[26px] flex-1 text-[11px] transition-colors " +
+                    (calcOptions.algorithm === option.id
+                      ? "bg-primary-dim text-primary-hi"
+                      : "bg-[#0e151b] text-muted hover:text-ink")
+                  }
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+            <p className="mt-1 text-[11px] leading-relaxed text-faint">
+              三种策略共用同一次窗口搜索；引擎按所选策略调用对应的排程脚本。
+            </p>
+          </div>
           <p className="mt-1 text-[11px] leading-relaxed text-faint">
             目标上限填 0 表示全部；10,000 颗 × 6 天 × 60 s 约 2 分钟，官方 20 s 网格约 3 分钟（8 进程并行）。
           </p>

@@ -100,3 +100,18 @@ export function fmtElapsed(ms: number): string {
   const total = Math.max(0, Math.floor(ms / 1000));
   return pad(Math.floor(total / 60)) + ":" + pad(total % 60);
 }
+/* ------------------------------------------------------------------ */
+/* 赛题时域：2026-07-31T00:00:00Z ~ 2026-08-06T23:59:59Z                */
+/* ------------------------------------------------------------------ */
+
+export const TASK_MIN_START_MS = Date.parse("2026-07-31T00:00:00Z");
+export const TASK_MAX_END_MS = Date.parse("2026-08-06T23:59:59Z");
+
+/** 把 (startUtc, horizonHours) 钳到赛题允许的时域内 */
+export function clampTaskWindow(startUtc: string, horizonHours: number): { startUtc: string; horizonHours: number } {
+  const parsed = Date.parse(startUtc);
+  const start = Math.min(Math.max(Number.isFinite(parsed) ? parsed : TASK_MIN_START_MS, TASK_MIN_START_MS), TASK_MAX_END_MS - 3600 * 1000);
+  const maxHours = Math.max(1, Math.floor((TASK_MAX_END_MS - start) / 3600000));
+  const hours = Math.min(Math.max(1, Math.round(horizonHours)), maxHours, 720);
+  return { startUtc: new Date(start).toISOString(), horizonHours: hours };
+}

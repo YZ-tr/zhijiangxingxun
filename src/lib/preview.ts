@@ -59,6 +59,7 @@ export async function previewWindowPage(page: number, pageSize: number, filters:
     const score = Math.max(minScore, Math.min(MAX_SCORE, raw));
     data.push({
       id: "W-" + String(index + 1).padStart(6, "0"),
+      satId: String(10000 + index),
       satellite: SATELLITE_POOL[(index * 37) % SATELLITE_POOL.length],
       station: STATION_SEED[(index * 7) % STATION_SEED.length].name,
       startTime: new Date(startMs).toISOString(),
@@ -97,6 +98,8 @@ export async function previewGanttRows(): Promise<GanttRow[]> {
     rows.push({
       id: index + 1,
       station,
+      satellite: SATELLITE_POOL[(index * 13) % SATELLITE_POOL.length],
+      satId: String(10000 + index),
       startTime: new Date(startMs).toISOString(),
       duration: 120 + Math.floor(rand() * 121),
       score: Math.round((0.6 + rand() * 4.4) * 10) / 10,
@@ -104,6 +107,17 @@ export async function previewGanttRows(): Promise<GanttRow[]> {
   }
   rows.sort((left, right) => left.startTime.localeCompare(right.startTime));
   return rows;
+}
+
+function gmstRadians(epochMs: number): number {
+  const julianDay = epochMs / 86400000 + 2440587.5;
+  const centuries = (julianDay - 2451545.0) / 36525.0;
+  const degrees =
+    280.46061837 +
+    360.98564736629 * (julianDay - 2451545.0) +
+    0.000387933 * centuries * centuries -
+    (centuries * centuries * centuries) / 38710000.0;
+  return (((((degrees % 360) + 360) % 360) * Math.PI) / 180);
 }
 
 /** 单星轨迹演示数据：一条合理的低轨弧段 */
@@ -120,11 +134,20 @@ export function previewTrack(name: string, startIso: string, endIso: string): Pr
     const lat = 51.6 * Math.sin(ratio * Math.PI * 3 + phase);
     const rawLon = baseLon + ratio * 540 + phase * 10;
     const lon = ((((rawLon + 180) % 360) + 360) % 360) - 180;
+    const altKm = 540 + 20 * Math.sin(ratio * 6);
+    const radiusKm = 6371 + altKm;
+    const latRad = (lat * Math.PI) / 180;
+    // 演示数据也给一份「准惯性」坐标：把地固坐标绕极轴转一个恒星时角
+    const gmst = gmstRadians(start + span * ratio);
+    const lonRad = (lon * Math.PI) / 180 + gmst;
     points.push({
       t: new Date(start + span * ratio).toISOString(),
       lat: Math.round(lat * 1000) / 1000,
       lon: Math.round(lon * 1000) / 1000,
-      alt: Math.round((540 + 20 * Math.sin(ratio * 6)) * 10) / 10,
+      alt: Math.round(altKm * 10) / 10,
+      x: Math.round(radiusKm * Math.cos(latRad) * Math.cos(lonRad) * 1000) / 1000,
+      y: Math.round(radiusKm * Math.cos(latRad) * Math.sin(lonRad) * 1000) / 1000,
+      z: Math.round(radiusKm * Math.sin(latRad) * 1000) / 1000,
     });
   }
   return Promise.resolve({ name, points });

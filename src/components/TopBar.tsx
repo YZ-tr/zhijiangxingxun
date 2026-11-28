@@ -3,9 +3,10 @@ import { ArrowLeft, Download, Pencil, Play } from "lucide-react";
 import { Select } from "./ui";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { useStore } from "../store/useStore";
-import { cancelCalculation, exportWindows, startRealCalculation } from "../lib/backend";
-import { fmtDateTime, toEngineTime } from "../lib/format";
+import { cancelCalculation, exportSubmission, startRealCalculation } from "../lib/backend";
+import { clampTaskWindow, fmtDateTime, toEngineTime } from "../lib/format";
 import { TASK_STATUS_LABEL, TASK_STATUS_TONE } from "../lib/tasks";
+import type { ExportReport } from "../types";
 
 /** 顶部工具栏：返回任务列表 / 任务名（点击重命名）/ 状态 / 预设与权重 / 计算与导出 */
 export function TopBar() {
@@ -25,6 +26,8 @@ export function TopBar() {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [confirmExit, setConfirmExit] = useState(false);
+  const [report, setReport] = useState<ExportReport | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -57,8 +60,9 @@ export function TopBar() {
     const store = useStore.getState();
     const files = task.filePaths;
     const options = task.calcOptions;
-    const startMs = Date.parse(task.startUtc);
-    const endMs = startMs + task.horizonHours * 3600 * 1000;
+    const clamped = clampTaskWindow(task.startUtc, task.horizonHours);
+    const startMs = Date.parse(clamped.startUtc);
+    const endMs = startMs + clamped.horizonHours * 3600 * 1000;
     const imported = [files.tle?.path, files.stations?.path].filter(Boolean).length;
 
     store.pushLog(
@@ -83,13 +87,21 @@ export function TopBar() {
       end: toEngineTime(new Date(endMs).toISOString()),
       step: options.stepSeconds,
       maxSats: options.maxSats,
+      maxPerStation: useStore.getState().constraints.maxSimultaneous,
+      guardS: useStore.getState().constraints.guardS,
+      cooldownHours: useStore.getState().constraints.cooldownHours,
+      maxObsSeconds: useStore.getState().constraints.maxDwellS,
+      algorithm: options.algorithm,
       illum: options.illum,
       jobs: 0,
     });
   };
 
   const handleExport = () => {
-    void exportWindows(useStore.getState().windowsList);
+    setExportError(null);
+    exportSubmission(task.id)
+      .then(setReport)
+      .catch((error) => setExportError(String(error)));
   };
 
   return (
@@ -187,7 +199,7 @@ export function TopBar() {
         </button>
         <button type="button" className="btn" onClick={handleExport}>
           <Download size={13} />
-          导出结果
+          导出提交文件
         </button>
       </div>
 
@@ -206,6 +218,84 @@ export function TopBar() {
           exitWorkspace();
         }}
       />
+      {report || exportError ? (
+        <div className="fixed inset-0 z-50 grid place-items-center bg-black/60 px-4">
+          <div className="w-full max-w-[560px] rounded-panel border border-line-strong bg-panel shadow-[0_24px_60px_-24px_rgba(0,0,0,0.9)]">
+            <div className="flex items-center gap-2 border-b border-line px-3 py-2">
+              <span className="text-[13px] font-semibold text-ink">
+                {exportError ? "导出失败" : "提交文件已导出"}
+              </span>
+              {report ? (
+                <span className={report.errorCount > 0 ? "tag-badge" : "tag-badge"} data-tone={report.errorCount > 0 ? "danger" : "ok"}>
+                  {report.errorCount > 0 ? report.errorCount + " 个硬错误" : "校验通过"}
+                </span>
+              ) : null}
+              <span className="flex-1" />
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="关闭导出结果"
+                onClick={() => {
+                  setReport(null);
+                  setExportError(null);
+                }}
+              >
+                ✕
+              </button>
+            </div>
+
+            {exportError ? (
+              <p className="px-3 py-4 text-[12px] leading-relaxed text-danger">{exportError}</p>
+            ) : report ? (
+              <div className="max-h-[60vh] overflow-y-auto px-3 py-3">
+                <p className="num select-all break-all rounded-tool border border-line bg-[#0a0f14] px-2 py-1.5 text-[11px] text-ink-2">
+                  {report.path}
+                </p>
+                <div className="mt-2 grid grid-cols-4 gap-2 text-center">
+                  {[
+                    { label: "观测条数", value: report.observations },
+                    { label: "覆盖卫星", value: report.satellites },
+                    { label: "站点数", value: report.sites },
+                    { label: "预计得分", value: report.estimatedScore.toFixed(2) },
+                  ].map((item) => (
+                    <div key={item.label} className="rounded-tool border border-line bg-[#0a0f14] px-1 py-1.5">
+                      <div className="num text-[13px] text-ink">{item.value}</div>
+                      <div className="text-[10px] text-faint">{item.label}</div>
+                    </div>
+                  ))}
+                </div>
+                <p className="mt-2 text-[11px] text-faint">
+                  基础分 {report.baseScore.toFixed(2)} × 错误率 {report.errorRate.toFixed(2)} = 预计 {report.estimatedScore.toFixed(2)}
+                </p>
+                {report.errors.length > 0 ? (
+                  <div className="mt-3">
+                    <div className="mb-1 text-[11px] font-semibold text-danger">硬错误（{report.errorCount}）</div>
+                    <ul className="space-y-0.5 text-[11px] leading-relaxed text-danger/90">
+                      {report.errors.map((item) => (
+                        <li key={item}>· {item}</li>
+                      ))}
+                    </ul>
+                    {report.errorCount > report.errors.length ? (
+                      <div className="mt-1 text-[10px] text-faint">仅显示前 {report.errors.length} 条</div>
+                    ) : null}
+                  </div>
+                ) : null}
+                {report.warnings.length > 0 ? (
+                  <div className="mt-3">
+                    <div className="mb-1 text-[11px] font-semibold text-warn">提示（{report.warningCount}）</div>
+                    <ul className="space-y-0.5 text-[11px] leading-relaxed text-warn/90">
+                      {report.warnings.map((item) => (
+                        <li key={item}>· {item}</li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
     </header>
   );
 }

@@ -51,19 +51,19 @@ export const taskPresets: TaskPreset[] = [
     id: "optical-std",
     name: "光学常规测控 v2",
     note: "可见光载荷 · 仰角 ≥10° · 120 s 驻留",
-    defaults: { minElevDeg: 10, dwellS: 120, guardS: 30, maxDwellS: 240, cooldownHours: 48, maxSimultaneous: 3 },
+    defaults: { minElevDeg: 10, dwellS: 120, guardS: 30, maxDwellS: 240, cooldownHours: 48, maxSimultaneous: 1 },
   },
   {
     id: "optical-fast",
     name: "光学快速响应 v1",
     note: "高仰角优先 · 切换 20 s · 24 h 复测",
-    defaults: { minElevDeg: 15, dwellS: 120, guardS: 20, maxDwellS: 180, cooldownHours: 24, maxSimultaneous: 2 },
+    defaults: { minElevDeg: 15, dwellS: 120, guardS: 20, maxDwellS: 180, cooldownHours: 24, maxSimultaneous: 1 },
   },
   {
     id: "sar-allweather",
     name: "SAR 全天候测控",
     note: "全天时 · 仰角 ≥5° · 长驻留 180 s",
-    defaults: { minElevDeg: 5, dwellS: 180, guardS: 30, maxDwellS: 240, cooldownHours: 36, maxSimultaneous: 2 },
+    defaults: { minElevDeg: 5, dwellS: 180, guardS: 30, maxDwellS: 240, cooldownHours: 36, maxSimultaneous: 1 },
   },
   {
     id: "leo-survey",

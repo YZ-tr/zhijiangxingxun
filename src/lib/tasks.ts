@@ -38,7 +38,7 @@ export function normalizeTask(raw: Partial<TaskConfig>): TaskConfig {
     filePaths: { ...emptyTaskFiles(), ...(raw.filePaths ?? {}) },
     startUtc: String(raw.startUtc ?? now),
     horizonHours: Number(raw.horizonHours ?? 144),
-    calcOptions: { stepSeconds: 60, maxSats: 0, illum: true, ...(raw.calcOptions ?? {}) },
+    calcOptions: { stepSeconds: 60, maxSats: 0, illum: true, algorithm: "balanced", ...(raw.calcOptions ?? {}) },
     dbPath: raw.dbPath ?? null,
     totalWindows: Number(raw.totalWindows ?? 0),
     scheduledWindows: Number(raw.scheduledWindows ?? 0),

@@ -11,6 +11,7 @@ import type {
   LogEntry,
   PriorityFileState,
   PriorityLevel,
+  SceneFrame,
   SceneLayers,
   StationRow,
   TaskConfig,
@@ -22,6 +23,7 @@ import type {
   WindowFilters,
 } from "../types";
 import { EPOCH_UTC, taskPresets, weightProfiles } from "../data/mock";
+import { clampTaskWindow } from "../lib/format";
 
 export type DrawerKey = "constraints" | "detail" | "logs" | "alerts";
 
@@ -87,7 +89,7 @@ function makeTask(name: string): TaskConfig {
     filePaths: emptyTaskFiles(),
     startUtc: new Date(EPOCH_UTC).toISOString(),
     horizonHours: 144,
-    calcOptions: { stepSeconds: 60, maxSats: 0, illum: true },
+    calcOptions: { stepSeconds: 60, maxSats: 0, illum: true, algorithm: "balanced" },
     dbPath: null,
     totalWindows: 0,
     scheduledWindows: 0,
@@ -142,13 +144,14 @@ export interface PlannerStore {
   selectedWindowId: string | null;
   /** 当前选中的窗口（联动 Cesium / 甘特图） */
   selectedWindow: WindowData | null;
-
   /* 运行时 */
   alerts: AlertItem[];
   logs: LogEntry[];
   calc: CalcState;
   calcStartedAt: number;
   layers: SceneLayers;
+  /** 3D 场景坐标系（会话级状态，不写进任务） */
+  sceneFrame: SceneFrame;
   drawers: Record<DrawerKey, boolean>;
   environment: EnvironmentInfo;
 
@@ -188,8 +191,18 @@ export interface PlannerStore {
   setWindowError: (message: string | null) => void;
   setWindowMaxScore: (score: number) => void;
 
+  /* 时间游标（演示） */
+  timeCursorMs: number | null;
+  isPlaying: boolean;
+  playbackRate: number;
+  setTimeCursor: (ms: number | null) => void;
+  setPlaying: (on: boolean) => void;
+  setPlaybackRate: (rate: number) => void;
+
   /* 交互 */
   selectWindow: (id: string | null) => void;
+  /** 直接用一条窗口数据选中（甘特图里的窗口可能不在已加载分页里） */
+  selectWindowData: (window: WindowData | null) => void;
   setDrawer: (key: DrawerKey, open: boolean) => void;
   pushAlert: (level: AlertItem["level"], message: string) => void;
   dismissAlert: (id: string) => void;
@@ -206,6 +219,7 @@ export interface PlannerStore {
   /* 环境 / 场景 */
   setEnvironment: (env: EnvironmentInfo) => void;
   setLayers: (patch: Partial<SceneLayers>) => void;
+  setSceneFrame: (frame: SceneFrame) => void;
 }
 
 export const useStore = create<PlannerStore>()((set) => ({
@@ -233,12 +247,16 @@ export const useStore = create<PlannerStore>()((set) => ({
   windowError: null,
   selectedWindowId: null,
   selectedWindow: null,
+  timeCursorMs: null,
+  isPlaying: false,
+  playbackRate: 60,
 
   alerts: [],
   logs: [],
   calc: idleCalc(),
   calcStartedAt: 0,
   layers: { orbit: true, subpoint: false },
+  sceneFrame: "ecef",
   drawers: closedDrawers(),
   environment: { pythonPath: null, sidecarPath: null, platform: "unknown", tauri: false },
 
@@ -257,6 +275,8 @@ export const useStore = create<PlannerStore>()((set) => ({
         windowFilters: {},
         selectedWindowId: null,
         selectedWindow: null,
+        timeCursorMs: null,
+        isPlaying: false,
         satelliteSource: { ...emptySource },
         stationSource: { ...emptySource },
         stations: [],
@@ -303,6 +323,8 @@ export const useStore = create<PlannerStore>()((set) => ({
       windowFilters: {},
       selectedWindowId: null,
       selectedWindow: null,
+      timeCursorMs: null,
+      isPlaying: false,
       alerts: [],
       dbInfo: null,
       dbMissing: task.lastRunAt === null,
@@ -322,6 +344,8 @@ export const useStore = create<PlannerStore>()((set) => ({
       windowError: null,
       selectedWindowId: null,
       selectedWindow: null,
+      timeCursorMs: null,
+      isPlaying: false,
       alerts: [],
       calc: idleCalc(),
       calcStartedAt: 0,
@@ -335,8 +359,12 @@ export const useStore = create<PlannerStore>()((set) => ({
   setTaskWindow: (patch) =>
     set((state) => {
       if (!state.currentTask) return {};
-      const horizonHours = Math.max(1, Math.min(720, Math.round(patch.horizonHours ?? state.currentTask.horizonHours)));
-      const startUtc = patch.startUtc ?? state.currentTask.startUtc;
+      const clamped = clampTaskWindow(
+        patch.startUtc ?? state.currentTask.startUtc,
+        patch.horizonHours ?? state.currentTask.horizonHours,
+      );
+      const startUtc = clamped.startUtc;
+      const horizonHours = clamped.horizonHours;
       return {
         ...patchTask(state, { startUtc, horizonHours, status: statusAfterEdit(state.currentTask.status) }),
         logs: appendLog(
@@ -523,6 +551,21 @@ export const useStore = create<PlannerStore>()((set) => ({
   setTotalCount: (count) => set({ totalWindowsCount: count }),
   setFilters: (filters) => set({ windowFilters: filters }),
 
+  /* ---------------- 时间游标 / 演示 ---------------- */
+
+  selectWindowData: (window) =>
+    set({
+      selectedWindowId: window?.id ?? null,
+      selectedWindow: window,
+      timeCursorMs: window ? Date.parse(window.startTime) : null,
+      isPlaying: false,
+      drawers: { ...useStore.getState().drawers, detail: window !== null },
+    }),
+
+  setTimeCursor: (ms) => set({ timeCursorMs: ms }),
+  setPlaying: (on) => set({ isPlaying: on }),
+  setPlaybackRate: (rate) => set({ playbackRate: rate }),
+
   resetWindows: () =>
     set({
       windowsList: [],
@@ -531,6 +574,8 @@ export const useStore = create<PlannerStore>()((set) => ({
       windowError: null,
       selectedWindowId: null,
       selectedWindow: null,
+      timeCursorMs: null,
+      isPlaying: false,
     }),
 
   setLoadingWindows: (loading) => set({ isLoadingWindows: loading }),
@@ -540,11 +585,17 @@ export const useStore = create<PlannerStore>()((set) => ({
   /* ---------------- 交互 ---------------- */
 
   selectWindow: (id) =>
-    set((state) => ({
-      selectedWindowId: id,
-      selectedWindow: id ? state.windowsList.find((item) => item.id === id) ?? null : null,
-      drawers: { ...state.drawers, detail: id !== null },
-    })),
+    set((state) => {
+      const window = id ? state.windowsList.find((item) => item.id === id) ?? null : null;
+      return {
+        selectedWindowId: id,
+        selectedWindow: window,
+        // 选窗口即把游标放到窗口起点，方便直接播放
+        timeCursorMs: window ? Date.parse(window.startTime) : null,
+        isPlaying: false,
+        drawers: { ...state.drawers, detail: id !== null },
+      };
+    }),
   setDrawer: (key, open) => set((state) => ({ drawers: { ...state.drawers, [key]: open } })),
 
   pushAlert: (level, message) =>
@@ -632,6 +683,7 @@ export const useStore = create<PlannerStore>()((set) => ({
 
   setEnvironment: (environment) => set({ environment }),
   setLayers: (patch) => set((state) => ({ layers: { ...state.layers, ...patch } })),
+  setSceneFrame: (frame) => set({ sceneFrame: frame }),
 }));
 
 /** 取当前已加载窗口里的某一行 */

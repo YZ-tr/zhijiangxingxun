@@ -20,10 +20,13 @@ export function WindowDetailDrawer() {
   const selectWindow = useStore((state) => state.selectWindow);
   const setDrawer = useStore((state) => state.setDrawer);
 
-  const item = useMemo(
-    () => (selectedWindowId ? windowsList.find((row) => row.id === selectedWindowId) ?? null : null),
-    [selectedWindowId, windowsList],
-  );
+  const selectedWindow = useStore((state) => state.selectedWindow);
+  const item = useMemo(() => {
+    // 甘特图里点击的窗口可能不在已加载分页里，优先用 store 里的选中对象
+    if (selectedWindow && (!selectedWindowId || selectedWindow.id === selectedWindowId)) return selectedWindow;
+    if (!selectedWindowId) return null;
+    return windowsList.find((row) => row.id === selectedWindowId) ?? null;
+  }, [selectedWindow, selectedWindowId, windowsList]);
   const detail = useMemo(() => (item ? buildWindowDetail(item) : null), [item]);
 
   const option = useMemo<ChartOption>(() => {
@@ -119,6 +122,7 @@ export function WindowDetailDrawer() {
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="grid grid-cols-2 gap-x-4 gap-y-2 border-b border-line px-3 py-3">
             <Meta label="卫星" value={item.satellite} mono />
+            <Meta label="编目号" value={item.satId} mono small />
             <Meta label="地面站" value={item.station} />
             <Meta label="开始时间" value={fmtDateTimeIso(item.startTime)} mono small />
             <Meta label="驻留时长" value={fmtDuration(item.duration)} mono small />

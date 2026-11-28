@@ -1,11 +1,18 @@
 import { useActiveDb } from "./hooks/useActiveDb";
 import { useCalcProgress } from "./hooks/useCalcProgress";
 import { useFileDrop } from "./hooks/useFileDrop";
+import { usePlayback } from "./hooks/usePlayback";
 import { usePlannerBridge } from "./hooks/usePlannerBridge";
 import { useTaskPersistence } from "./hooks/useTaskPersistence";
 import { Launchpad } from "./pages/Launchpad";
 import { Workspace } from "./pages/Workspace";
 import { useStore } from "./store/useStore";
+
+
+
+
+
+
 
 
 
@@ -20,6 +27,7 @@ export default function App() {
   useFileDrop();
   useTaskPersistence();
   useActiveDb();
+  usePlayback();
 
   const isInWorkspace = useStore((state) => state.isInWorkspace);
   return isInWorkspace ? <Workspace /> : <Launchpad />;

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { Pause, Play } from "lucide-react";
 import { GanttChart } from "./GanttChart";
 import { fetchGanttData } from "../lib/backend";
 import { useStore } from "../store/useStore";
@@ -16,6 +17,13 @@ export function GanttPane({ className }: { className?: string }) {
   const stations = useStore((state) => state.stations);
   const selectedWindow = useStore((state) => state.selectedWindow);
   const selectWindow = useStore((state) => state.selectWindow);
+  const timeCursorMs = useStore((state) => state.timeCursorMs);
+  const setTimeCursor = useStore((state) => state.setTimeCursor);
+  const selectWindowData = useStore((state) => state.selectWindowData);
+  const isPlaying = useStore((state) => state.isPlaying);
+  const setPlaying = useStore((state) => state.setPlaying);
+  const playbackRate = useStore((state) => state.playbackRate);
+  const setPlaybackRate = useStore((state) => state.setPlaybackRate);
 
   const [rows, setRows] = useState<GanttRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -61,6 +69,29 @@ export function GanttPane({ className }: { className?: string }) {
     return { first, last, count: list.length };
   }, [rows]);
 
+  /**
+   * 甘特图里是全部已排程窗口，而右侧列表只加载了前几百条；
+   * 点击色块时先在已加载列表里找，找不到就用甘特行自己拼一条窗口数据。
+   */
+  const handleSelect = (windowId: string) => {
+    const loaded = useStore.getState().windowsList.find((item) => item.id === windowId);
+    if (loaded) {
+      selectWindow(windowId);
+      return;
+    }
+    const row = (rows ?? []).find((item) => "W-" + String(item.id).padStart(6, "0") === windowId);
+    if (!row) return;
+    selectWindowData({
+      id: windowId,
+      satId: row.satId,
+      satellite: row.satellite,
+      station: row.station,
+      startTime: row.startTime,
+      duration: row.duration,
+      score: row.score,
+    });
+  };
+
   const loading = rows === null;
   const empty = !loading && (rows?.length ?? 0) === 0;
 
@@ -70,6 +101,32 @@ export function GanttPane({ className }: { className?: string }) {
         <span className="whitespace-nowrap text-[12px] font-semibold tracking-[0.03em]">地面站资源甘特图</span>
         <span className="num whitespace-nowrap text-[11px] text-faint">UTC · 已排程窗口</span>
         <span className="min-w-[8px] flex-1" />
+
+        <div className="flex flex-none items-center gap-1">
+          <button
+            type="button"
+            className="icon-btn h-[22px] w-[22px]"
+            disabled={!selectedWindow}
+            title={isPlaying ? "暂停演示" : "播放演示（卫星沿轨道飞行）"}
+            aria-label={isPlaying ? "暂停演示" : "播放演示"}
+            onClick={() => setPlaying(!isPlaying)}
+          >
+            {isPlaying ? <Pause size={12} /> : <Play size={12} />}
+          </button>
+          <button
+            type="button"
+            className="num h-[22px] rounded-[2px] border border-line px-1.5 text-[10px] text-muted transition-colors hover:border-line-strong hover:text-ink disabled:opacity-40"
+            disabled={!selectedWindow}
+            title="演示倍速：1 秒真实时间对应多少秒任务时间"
+            onClick={() => {
+              const rates = [1, 30, 60, 300];
+              const index = rates.indexOf(playbackRate);
+              setPlaybackRate(rates[(index + 1) % rates.length]);
+            }}
+          >
+            {playbackRate}×
+          </button>
+        </div>
         <div className="hidden flex-none items-center gap-3 pr-1 min-[1280px]:flex">
           <span className="flex items-center gap-1.5 whitespace-nowrap text-[11px] text-muted">
             <i className="inline-block h-[7px] w-[10px] rounded-[1px]" style={{ background: "rgb(126,200,224)" }} />
@@ -80,6 +137,7 @@ export function GanttPane({ className }: { className?: string }) {
             选中
           </span>
         </div>
+        <span className="hidden whitespace-nowrap text-[10px] text-faint min-[1360px]:inline">拖动游标或播放演示</span>
         <span className="h-[14px] w-px flex-none bg-line-strong" />
         <span className="num whitespace-nowrap text-[11px] text-faint">
           {stationNames.length} 站 · {stats ? fmtNumber(stats.count) + " 项窗口" : "0 项窗口"}
@@ -89,7 +147,15 @@ export function GanttPane({ className }: { className?: string }) {
 
       <div className="relative min-h-0 flex-1 bg-panel">
         {rows !== null && rows.length > 0 ? (
-          <GanttChart rows={rows} stations={stationNames} selected={selectedWindow} onSelect={selectWindow} />
+          <GanttChart
+            rows={rows}
+            stations={stationNames}
+            selected={selectedWindow}
+            cursorMs={timeCursorMs}
+            onSelect={handleSelect}
+            onScrub={setTimeCursor}
+            isPlaying={isPlaying}
+          />
         ) : null}
 
         {loading ? (
