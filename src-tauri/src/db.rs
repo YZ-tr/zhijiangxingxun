@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct WindowRow {
     pub id: String,
+    /// TLE 编目号：同名卫星可能有多颗（例如 9 个 "IUS R/B(2)"），3D 轨迹必须按它取
+    pub sat_id: String,
     pub satellite: String,
     pub station: String,
     pub start_time: String,
@@ -48,6 +50,8 @@ pub struct WindowFilters {
 pub struct GanttRow {
     pub id: i64,
     pub station: String,
+    pub satellite: String,
+    pub sat_id: String,
     pub start_time: String,
     pub duration: i64,
     pub score: f64,
@@ -139,7 +143,7 @@ pub fn query_windows(
     let limit = page_size.clamp(1, 1000);
     let offset = page.max(0) * limit;
     let sql = format!(
-        "SELECT id, satellite, station, start_time, duration, score FROM windows \
+        "SELECT id, sat_id, satellite, station, start_time, duration, score FROM windows \
          WHERE 1 = 1{clause} ORDER BY score DESC, id ASC LIMIT ? OFFSET ?"
     );
 
@@ -159,11 +163,12 @@ pub fn query_windows(
         let id: i64 = row.get(0).map_err(|error| error.to_string())?;
         data.push(WindowRow {
             id: format!("W-{id:06}"),
-            satellite: row.get(1).map_err(|error| error.to_string())?,
-            station: row.get(2).map_err(|error| error.to_string())?,
-            start_time: row.get(3).map_err(|error| error.to_string())?,
-            duration: row.get(4).map_err(|error| error.to_string())?,
-            score: row.get(5).map_err(|error| error.to_string())?,
+            sat_id: row.get(1).map_err(|error| error.to_string())?,
+            satellite: row.get(2).map_err(|error| error.to_string())?,
+            station: row.get(3).map_err(|error| error.to_string())?,
+            start_time: row.get(4).map_err(|error| error.to_string())?,
+            duration: row.get(5).map_err(|error| error.to_string())?,
+            score: row.get(6).map_err(|error| error.to_string())?,
         });
     }
 
@@ -182,7 +187,7 @@ pub fn query_gantt(
     limit: i64,
 ) -> Result<Vec<GanttRow>, String> {
     let mut sql = String::from(
-        "SELECT id, station, start_time, duration, score FROM windows WHERE scheduled = 1",
+        "SELECT id, station, satellite, sat_id, start_time, duration, score FROM windows WHERE scheduled = 1",
     );
     let mut params: Vec<Value> = Vec::new();
     if let Some(from) = from.filter(|value| !value.is_empty()) {
@@ -208,9 +213,11 @@ pub fn query_gantt(
         data.push(GanttRow {
             id: row.get(0).map_err(|error| error.to_string())?,
             station: row.get(1).map_err(|error| error.to_string())?,
-            start_time: row.get(2).map_err(|error| error.to_string())?,
-            duration: row.get(3).map_err(|error| error.to_string())?,
-            score: row.get(4).map_err(|error| error.to_string())?,
+            satellite: row.get(2).map_err(|error| error.to_string())?,
+            sat_id: row.get(3).map_err(|error| error.to_string())?,
+            start_time: row.get(4).map_err(|error| error.to_string())?,
+            duration: row.get(5).map_err(|error| error.to_string())?,
+            score: row.get(6).map_err(|error| error.to_string())?,
         });
     }
     Ok(data)
@@ -324,6 +331,8 @@ mod tests {
         let all = query_gantt(&connection, None, None, 100).unwrap();
         assert_eq!(all.len(), 2, "只有 scheduled=1 的两行");
         assert_eq!(all[0].station, "1");
+        assert_eq!(all[0].satellite, "SAT-A");
+        assert_eq!(all[0].sat_id, "1");
 
         let ranged = query_gantt(
             &connection,

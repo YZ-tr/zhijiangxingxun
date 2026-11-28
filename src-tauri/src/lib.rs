@@ -1,5 +1,6 @@
 mod calc;
 mod db;
+mod export;
 mod sidecar;
 mod tasks;
 
@@ -16,6 +17,7 @@ pub fn run() {
             calc::demo_progress,
             calc::cancel_planning,
             calc::export_result,
+            export::export_submission,
             calc::set_active_db,
             calc::get_windows_paginated,
             calc::get_occupancy,

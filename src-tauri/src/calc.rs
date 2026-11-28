@@ -96,6 +96,16 @@ pub struct RealCalcOptions {
     pub end: Option<String>,
     pub step: Option<f64>,
     pub max_sats: Option<i64>,
+    /// 同一地面站同一时刻最多观测几颗（1=竞赛口径；缺省由引擎按 1 处理）
+    pub max_per_station: Option<i64>,
+    /// 同站相邻观测最小间隔（秒）
+    pub guard_s: Option<i64>,
+    /// 同星冷却（小时）
+    pub cooldown_hours: Option<f64>,
+    /// 单次观测最长保留秒数
+    pub max_obs_seconds: Option<i64>,
+    /// 排程策略：coverage / priority / balanced
+    pub algorithm: Option<String>,
     pub jobs: Option<i64>,
     pub illum: Option<bool>,
 }
@@ -258,6 +268,21 @@ pub fn start_real_calculation(
     }
     if let Some(max_sats) = options.max_sats.filter(|value| *value > 0) {
         command.arg("--max-sats").arg(max_sats.to_string());
+    }
+    if let Some(limit) = options.max_per_station.filter(|value| *value > 0) {
+        command.arg("--max-per-station").arg(limit.to_string());
+    }
+    if let Some(guard) = options.guard_s.filter(|value| *value >= 0) {
+        command.arg("--guard-s").arg(guard.to_string());
+    }
+    if let Some(hours) = options.cooldown_hours.filter(|value| *value >= 0.0) {
+        command.arg("--cooldown-hours").arg(hours.to_string());
+    }
+    if let Some(seconds) = options.max_obs_seconds.filter(|value| *value > 0) {
+        command.arg("--max-obs-seconds").arg(seconds.to_string());
+    }
+    if let Some(algorithm) = options.algorithm.as_deref().filter(|value| !value.is_empty()) {
+        command.arg("--algorithm").arg(algorithm);
     }
     if let Some(jobs) = options.jobs.filter(|value| *value >= 0) {
         command.arg("--jobs").arg(jobs.to_string());
@@ -518,6 +543,13 @@ pub struct TrackPoint {
     pub lat: f64,
     pub lon: f64,
     pub alt: f64,
+    /// GCRS（准惯性系）坐标，km —— 惯性系视图用
+    #[serde(default)]
+    pub x: Option<f64>,
+    #[serde(default)]
+    pub y: Option<f64>,
+    #[serde(default)]
+    pub z: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -539,6 +571,7 @@ struct TrackScriptOutput {
 pub async fn get_satellite_trajectory(
     app: AppHandle,
     satellite_name: String,
+    sat_catalog_id: Option<String>,
     start_time: String,
     end_time: String,
 ) -> Result<SatelliteTrack, String> {
@@ -550,9 +583,12 @@ pub async fn get_satellite_trajectory(
 
     tauri::async_runtime::spawn_blocking(move || {
         let mut command = sidecar::build_command(&launcher, &script);
+        command.arg("--name").arg(&satellite_name);
+        if let Some(catalog) = sat_catalog_id.as_deref().filter(|value| !value.is_empty()) {
+            // 同名卫星（如多个 "IUS R/B(2)"）必须按编目号区分，否则会取到另一颗的轨道
+            command.arg("--cat").arg(catalog);
+        }
         command
-            .arg("--name")
-            .arg(&satellite_name)
             .arg("--start")
             .arg(&start_time)
             .arg("--end")
