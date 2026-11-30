@@ -2755,7 +2755,7 @@ dependencies = [
 
 [[package]]
 name = "satellite-observer"
-version = "0.1.0-beta.9"
+version = "0.1.0-beta.19"
 dependencies = [
  "rusqlite",
  "serde",

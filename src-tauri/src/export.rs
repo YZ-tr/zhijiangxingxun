@@ -262,17 +262,19 @@ fn build(connection: &rusqlite::Connection) -> Result<Built, String> {
         }
     }
 
-    // 同星 48 h 冷却
-    let mut by_sat: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
-    for (_, start, _, norad) in &items {
-        by_sat.entry(*norad).or_default().push(*start);
+    // 同星 48 h 冷却：赛题口径是「相邻两次观测的间隔」，
+    // 按 上一次结束 → 下一次开始 判（比 开始→开始 严格，差一次观测的时长）
+    let mut by_sat: BTreeMap<i64, Vec<(i64, i64)>> = BTreeMap::new();
+    for (_, start, end, norad) in &items {
+        by_sat.entry(*norad).or_default().push((*start, *end));
     }
-    for (norad, mut starts) in by_sat {
-        starts.sort();
-        for pair in starts.windows(2) {
-            if pair[1] - pair[0] < COOLDOWN_S {
+    for (norad, mut spans) in by_sat {
+        spans.sort();
+        for pair in spans.windows(2) {
+            let gap = pair[1].0 - pair[0].1;
+            if gap < COOLDOWN_S {
                 push_capped(&mut errors, &mut error_count, format!(
-                    "编目号 {norad} 两次观测间隔 < 48 h（硬错误，第二次起不计分）"
+                    "编目号 {norad} 两次观测间隔 {gap} s < 48 h（硬错误，第二次起不计分）"
                 ));
             }
         }
@@ -381,9 +383,31 @@ mod tests {
         assert_eq!(built.observations[2].site_code, "site_2");
         assert_eq!(built.observations[0].start_time, "2026-08-01T00:00:00Z");
         assert_eq!(built.observations[0].end_time, "2026-08-01T00:04:00Z");
-        // 同站两条相隔 1 h（不违规）；SAT-B 只有 60 s（硬错误）；SAT-A 两条间隔 1 h < 48 h（硬错误）
+        // 同站两条相隔 1 h（不违规）；SAT-B 只有 60 s（硬错误）；
+        // SAT-A 两条：上一次结束 00:04 → 下一次开始 01:00，间隔 56 min < 48 h（硬错误）
         assert_eq!(built.error_count, 2, "{}", built.errors.join(" | "));
         assert_eq!(built.satellites, 2, "只统计已排程的 28446 与 25544");
+    }
+
+    #[test]
+    fn cooldown_uses_end_to_start() {
+        // 间隔正好 48 h（开始→开始）：按 结束→开始 只差 48 h - 240 s → 必须判硬错误。
+        // 若口径错用 开始→开始，这条会被放过，提交后第二次起不计分。
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE windows (
+                    id INTEGER PRIMARY KEY, sat_id TEXT, satellite TEXT, station TEXT,
+                    start_time TEXT, duration INTEGER, score REAL, scheduled INTEGER
+                );
+                INSERT INTO windows VALUES
+                    (1, '11111', 'SAT-X', 'STA-01', '2026-08-01T00:00:00Z', 240, 5.0, 1),
+                    (2, '11111', 'SAT-X', 'STA-01', '2026-08-03T00:00:00Z', 240, 5.0, 1);",
+            )
+            .unwrap();
+        let built = build(&connection).unwrap();
+        assert_eq!(built.error_count, 1, "{}", built.errors.join(" | "));
+        assert!(built.errors[0].contains("48 h"), "{}", built.errors[0]);
     }
 
     #[test]

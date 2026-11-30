@@ -85,6 +85,7 @@ pub struct DbInfo {
     pub max_score: f64,
     pub stations: i64,
     pub mode: String,
+    pub algorithm: String,
     pub generated_at: String,
 }
 
@@ -280,6 +281,8 @@ pub fn read_info(connection: &Connection, db_path: &Path) -> Result<DbInfo, Stri
         max_score: doc.get("max_score").and_then(|value| value.parse().ok()).unwrap_or(0.0),
         stations: doc.get("stations").and_then(|value| value.parse().ok()).unwrap_or(0),
         mode: doc.get("mode").cloned().unwrap_or_default(),
+        // 这一份结果是用哪种排程策略跑出来的（balanced / coverage / priority）
+        algorithm: doc.get("algorithm").cloned().unwrap_or_default(),
         generated_at: doc.get("generated_at").cloned().unwrap_or_default(),
     })
 }
