@@ -13,6 +13,7 @@ Tauri v2 + React 19 + TypeScript + Vite + TailwindCSS v4 + Zustand 的桌面端�
 > **新同学先读 [第 12 节 · 团队协作](#12-团队协作新同学先读这节)** —— 环境准备、分支规则，以及怎么让 AI 助手把你的改动安全提交上来。
 > 打包/发布相关的实现细节见 [docs/运行时打包说明.md](docs/运行时打包说明.md)。
 > 重写 Python 算法（窗口搜索 / 均衡排程）前先读 [docs/算法接口.md](docs/算法接口.md) —— 输入输出 CSV、CLI、SQLite 结构、硬约束与自测清单都在里面。
+> 最新安装包在 [Releases](https://github.com/YZ-tr/zhijiangxingxun/releases/latest)：下载 `Satellite Observation Planner_<版本>_x64-setup.exe`，当前用户安装、无需管理员；包未签名，首次运行点「更多信息 → 仍要运行」。
 
 ## 1. 数据流（现在是真的在算）
 
