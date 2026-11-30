@@ -1,10 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, Download, Pencil, Play } from "lucide-react";
-import { Select } from "./ui";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { useStore } from "../store/useStore";
 import { cancelCalculation, exportSubmission, startRealCalculation } from "../lib/backend";
-import { clampTaskWindow, fmtDateTime, toEngineTime } from "../lib/format";
+import { clampTaskWindow, effectiveEndMs, fmtDateTime, horizonLabel, toEngineTime } from "../lib/format";
 import { TASK_STATUS_LABEL, TASK_STATUS_TONE } from "../lib/tasks";
 import type { ExportReport } from "../types";
 
@@ -14,12 +13,6 @@ export function TopBar() {
   const setTaskName = useStore((state) => state.setTaskName);
   const exitWorkspace = useStore((state) => state.exitWorkspace);
   const running = useStore((state) => state.calc.running);
-  const taskPresets = useStore((state) => state.taskPresets);
-  const activePreset = useStore((state) => state.activePreset);
-  const setPreset = useStore((state) => state.setPreset);
-  const weightProfiles = useStore((state) => state.weightProfiles);
-  const activeWeightProfile = useStore((state) => state.activeWeightProfile);
-  const setWeightProfile = useStore((state) => state.setWeightProfile);
   const setDrawer = useStore((state) => state.setDrawer);
   const pushLog = useStore((state) => state.pushLog);
 
@@ -62,7 +55,7 @@ export function TopBar() {
     const options = task.calcOptions;
     const clamped = clampTaskWindow(task.startUtc, task.horizonHours);
     const startMs = Date.parse(clamped.startUtc);
-    const endMs = startMs + clamped.horizonHours * 3600 * 1000;
+    const endMs = effectiveEndMs(clamped.startUtc, clamped.horizonHours);
     const imported = [files.tle?.path, files.stations?.path].filter(Boolean).length;
 
     store.pushLog(
@@ -161,35 +154,10 @@ export function TopBar() {
             >
               <span>{fmtDateTime(Date.parse(task.startUtc))}</span>
               <span className="text-faint">/</span>
-              <span>{task.horizonHours % 24 === 0 ? task.horizonHours / 24 + " 天" : task.horizonHours + " h"}</span>
+              <span>{horizonLabel(task.horizonHours)}</span>
             </button>
           </div>
         </div>
-      </div>
-
-      <div className="flex flex-none items-center gap-2">
-        <Select
-          label="预设"
-          ariaLabel="任务预设"
-          className="w-[206px]"
-          value={activePreset.id}
-          options={taskPresets.map((preset) => ({ id: preset.id, label: preset.name, note: preset.note }))}
-          onChange={setPreset}
-        />
-        <Select
-          label="权重"
-          ariaLabel="权重方案"
-          className="w-[176px]"
-          value={activeWeightProfile.id}
-          options={weightProfiles.map((profile) => ({
-            id: profile.id,
-            label: profile.name,
-            note:
-              "覆盖 " + profile.weights.coverage + " / 频次 " + profile.weights.frequency +
-              " / 优先 " + profile.weights.priority + " / 仰角 " + profile.weights.elevation,
-          }))}
-          onChange={setWeightProfile}
-        />
       </div>
 
       <div className="flex flex-1 items-center justify-end gap-2">

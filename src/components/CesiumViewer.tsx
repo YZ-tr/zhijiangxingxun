@@ -8,7 +8,7 @@ type CesiumViewerProps = {
   stations: GroundStation[];
   selectedWindow: WindowData | null;
   layers: SceneLayers;
-  /** 地固系（ECEF）/ 惯性系（TEME） */
+  /** 地固系（ECEF）/ 惯性系（GCRS，绘制时转到冻结的地固系） */
   frame: SceneFrame;
   /** 惯性系的参考时刻（ISO）：以该时刻的恒星时为基准 */
   referenceTime: string | null;
@@ -17,7 +17,6 @@ type CesiumViewerProps = {
 };
 
 const HOME = { lon: 100, lat: 28, height: 2.2e7 };
-const EARTH_MEAN_RADIUS_M = 6_371_000;
 
 /**
  * 标签清晰度：
@@ -53,18 +52,44 @@ function greenwichSiderealTime(date: Cesium.JulianDate): number {
   return Cesium.Math.toRadians(((degrees % 360) + 360) % 360);
 }
 
-/** 在轨迹上按时间插值出卫星位置（线性插值，60 s 采样下足够平滑） */
-function sampleTrack(points: TrackPoint[], ms: number, frame: SceneFrame): Cesium.Cartesian3 | null {
+/** 按时间在轨迹上插值出经纬高（用于地固系下的地平线判断） */
+function interpolateTrackPoint(points: TrackPoint[], ms: number): TrackPoint | null {
   if (points.length === 0) return null;
-  const toCartesian = (point: TrackPoint) =>
-    frame === "eci" && typeof point.x === "number"
-      ? new Cesium.Cartesian3(point.x * 1000, (point.y ?? 0) * 1000, (point.z ?? 0) * 1000)
-      : Cesium.Cartesian3.fromDegrees(point.lon, point.lat, point.alt * 1000);
+  if (ms <= Date.parse(points[0].t)) return points[0];
+  const last = points[points.length - 1];
+  if (ms >= Date.parse(last.t)) return last;
+  let low = 0;
+  let high = points.length - 1;
+  while (high - low > 1) {
+    const mid = (low + high) >> 1;
+    if (Date.parse(points[mid].t) <= ms) low = mid;
+    else high = mid;
+  }
+  const t0 = Date.parse(points[low].t);
+  const t1 = Date.parse(points[high].t);
+  const ratio = t1 > t0 ? (ms - t0) / (t1 - t0) : 0;
+  const a = points[low];
+  const b = points[high];
+  return {
+    t: a.t,
+    lat: a.lat + (b.lat - a.lat) * ratio,
+    lon: a.lon + (b.lon - a.lon) * ratio,
+    alt: a.alt + (b.alt - a.alt) * ratio,
+  };
+}
+
+/** 在轨迹上按时间插值出卫星位置（线性插值，60 s 采样下足够平滑） */
+function sampleTrack(
+  points: TrackPoint[],
+  ms: number,
+  toScene: (point: TrackPoint) => Cesium.Cartesian3,
+): Cesium.Cartesian3 | null {
+  if (points.length === 0) return null;
 
   const first = points[0];
   const last = points[points.length - 1];
-  if (ms <= Date.parse(first.t)) return toCartesian(first);
-  if (ms >= Date.parse(last.t)) return toCartesian(last);
+  if (ms <= Date.parse(first.t)) return toScene(first);
+  if (ms >= Date.parse(last.t)) return toScene(last);
 
   let low = 0;
   let high = points.length - 1;
@@ -76,29 +101,31 @@ function sampleTrack(points: TrackPoint[], ms: number, frame: SceneFrame): Cesiu
   const t0 = Date.parse(points[low].t);
   const t1 = Date.parse(points[high].t);
   const ratio = t1 > t0 ? (ms - t0) / (t1 - t0) : 0;
-  return Cesium.Cartesian3.lerp(toCartesian(points[low]), toCartesian(points[high]), ratio, new Cesium.Cartesian3());
+  return Cesium.Cartesian3.lerp(toScene(points[low]), toScene(points[high]), ratio, new Cesium.Cartesian3());
 }
 
-/** 线段（地面站 -> 卫星）到地心的最短距离，用来判断视线是否穿过地球 */
-function distanceToEarthCenter(from: Cesium.Cartesian3, to: Cesium.Cartesian3): number {
-  const segment = Cesium.Cartesian3.subtract(to, from, new Cesium.Cartesian3());
-  const lengthSquared = Cesium.Cartesian3.dot(segment, segment);
-  const t = lengthSquared > 0 ? Cesium.Math.clamp(-Cesium.Cartesian3.dot(from, segment) / lengthSquared, 0, 1) : 0;
-  const closest = Cesium.Cartesian3.add(
-    from,
-    Cesium.Cartesian3.multiplyByScalar(segment, t, new Cesium.Cartesian3()),
+/**
+ * 卫星是否在地面站本地地平线以上。
+ * 用测地法线判断（等价仰角 > 0°），不能拿"到地心的距离 > 6371 km"来判——
+ * 站点自身的地心距是 6356.8（极点）~ 6378.1（赤道），高纬站点会被恒判为不可见。
+ */
+function isAboveHorizon(station: Cesium.Cartesian3, satellite: Cesium.Cartesian3): boolean {
+  const normal = Cesium.Ellipsoid.WGS84.geodeticSurfaceNormal(station, new Cesium.Cartesian3());
+  const toSatellite = Cesium.Cartesian3.normalize(
+    Cesium.Cartesian3.subtract(satellite, station, new Cesium.Cartesian3()),
     new Cesium.Cartesian3(),
   );
-  return Cesium.Cartesian3.magnitude(closest);
+  return Cesium.Cartesian3.dot(normal, toSatellite) > 0;
 }
 
 /**
  * 离线 CesiumJS 场景。
- *   · baseLayer: false + EllipsoidTerrainProvider —— 不访问任何在线底图 / 地形 / Ion 服务；
+ *   · 底图用随包的 world.jpg（SingleTileImageryProvider）+ EllipsoidTerrainProvider —— 有海陆轮廓，
+ *     但不访问任何在线底图 / 地形 / Ion 服务；
  *   · 默认只画地球与当前任务的地面站；
  *   · 只有选中某条窗口时才向后端要这一颗星的轨迹（绝不全量加载）；
- *   · 地固系 / 惯性系切换只改变实体的坐标表达，不动相机参考系
- *     （Cesium 的 globe 不支持旋转相机参考系，会在渲染里抛 NaN）。
+ *   · 地固系 / 惯性系切换只改变卫星的坐标表达（惯性系把 GCRS 转回冻结的地固系），
+ *     站点与贴图都不动 —— 否则站点会离开自己的经纬度看起来"漂了"半个地球。
  */
 export function CesiumViewer({ stations, selectedWindow, layers, frame, referenceTime, cursorMs }: CesiumViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -111,7 +138,12 @@ export function CesiumViewer({ stations, selectedWindow, layers, frame, referenc
   const trackEntitiesRef = useRef<Cesium.Entity[]>([]);
   const cacheRef = useRef<{ key: string; frame: SceneFrame; points: TrackPoint[] } | null>(null);
   /** 当前画出来的轨道：供游标插值使用 */
-  const trackRef = useRef<{ points: TrackPoint[]; frame: SceneFrame; stationPosition: Cesium.Cartesian3 | null } | null>(null);
+  const trackRef = useRef<{
+    points: TrackPoint[];
+    frame: SceneFrame;
+    stationPosition: Cesium.Cartesian3 | null;
+    stationEcef: Cesium.Cartesian3 | null;
+  } | null>(null);
   const satelliteEntityRef = useRef<Cesium.Entity | null>(null);
   const beamEntityRef = useRef<Cesium.Entity | null>(null);
 
@@ -120,25 +152,37 @@ export function CesiumViewer({ stations, selectedWindow, layers, frame, referenc
   const [loading, setLoading] = useState(false);
 
   /**
-   * 惯性系：ECEF -> 准惯性系的旋转矩阵（绕极轴转一个恒星时角，只旋转、不平移）。
-   * 卫星轨迹用后端给的 GCRS 坐标；地面站用这个矩阵旋过去，
-   * 两者相差约 0.4°（GCRS 与平春分点的岁差），对可视化无影响。
+   * 惯性系：把后端给的 GCRS 坐标转到「以参考时刻冻结的地固系」。
+   *
+   * Cesium 的 globe 只能钉在地固系、本体转不动。早先的做法是反过来把站点旋进惯性系，
+   * 站点就会离开自己的经纬度（贴图上最多偏半个地球），看上去就是"站漂了"。
+   * 这里改成：站点/贴图都不动，用 Rz(-GMST) 把卫星轨道转回来。
+   * 星-站相对几何完全不变，站点仍然压在自己的真实位置上。
    */
-  const fixedToInertial = useMemo(() => {
+  const inertialToFixed = useMemo(() => {
     if (frame !== "eci") return null;
     const date = Cesium.JulianDate.fromIso8601(referenceTime ?? new Date().toISOString());
-    const rotation = Cesium.Matrix3.fromRotationZ(greenwichSiderealTime(date));
+    const rotation = Cesium.Matrix3.fromRotationZ(-greenwichSiderealTime(date));
     return Cesium.Matrix4.fromRotationTranslation(rotation, Cesium.Cartesian3.ZERO, new Cesium.Matrix4());
   }, [frame, referenceTime]);
 
   const toWorld = useCallback(
-    (lon: number, lat: number, height: number) => {
-      const raw = Cesium.Cartesian3.fromDegrees(lon, lat, height);
-      return fixedToInertial
-        ? Cesium.Matrix4.multiplyByPoint(fixedToInertial, raw, new Cesium.Cartesian3())
-        : raw;
+    (lon: number, lat: number, height: number) => Cesium.Cartesian3.fromDegrees(lon, lat, height),
+    [],
+  );
+
+  /** 轨迹点 -> 场景坐标（惯性系下把 GCRS 转回冻结地固系，其余情况直接按经纬高） */
+  const toScene = useCallback(
+    (point: TrackPoint) => {
+      if (frame === "eci" && typeof point.x === "number") {
+        const eci = new Cesium.Cartesian3(point.x * 1000, (point.y ?? 0) * 1000, (point.z ?? 0) * 1000);
+        return inertialToFixed
+          ? Cesium.Matrix4.multiplyByPoint(inertialToFixed, eci, new Cesium.Cartesian3())
+          : eci;
+      }
+      return Cesium.Cartesian3.fromDegrees(point.lon, point.lat, point.alt * 1000);
     },
-    [fixedToInertial],
+    [frame, inertialToFixed],
   );
 
   /* ---------------- 初始化 Viewer（一次） ---------------- */
@@ -146,10 +190,26 @@ export function CesiumViewer({ stations, selectedWindow, layers, frame, referenc
     const container = containerRef.current;
     if (!container) return;
 
+    /*
+     * 离线地球贴图：public/earth/world.jpg（Vite 原样复制到 dist/earth/）。
+     * 4096×2048 等经纬度贴图，够看清海陆轮廓，又不需要任何在线瓦片 / Ion 服务。
+     * nightAlpha = 0.6：夜半球只压暗到六成，否则整片大陆看不见。
+     */
+    const globeImagery = new Cesium.ImageryLayer(
+      new Cesium.SingleTileImageryProvider({
+        url: "/earth/world.jpg",
+        // 单张贴图必须显式给尺寸（Cesium 不会解析图片头），要和 world.jpg 一致
+        tileWidth: 4096,
+        tileHeight: 2048,
+        rectangle: Cesium.Rectangle.MAX_VALUE,
+      }),
+    );
+    globeImagery.nightAlpha = 0.76;
+
     let viewer: Cesium.Viewer;
     try {
       viewer = new Cesium.Viewer(container, {
-        baseLayer: false,
+        baseLayer: globeImagery,
         terrainProvider: new Cesium.EllipsoidTerrainProvider(),
         animation: false,
         timeline: false,
@@ -184,7 +244,8 @@ export function CesiumViewer({ stations, selectedWindow, layers, frame, referenc
     viewer.scene.backgroundColor = Cesium.Color.fromCssColorString("#05080b");
     viewer.scene.globe.baseColor = Cesium.Color.fromCssColorString("#0b141b");
     viewer.scene.globe.showGroundAtmosphere = false;
-    viewer.scene.globe.enableLighting = false;
+    // 晨昏线：太阳方向取自场景时钟（下面有把时钟对齐到任务时刻的 effect）
+    viewer.scene.globe.enableLighting = true;
     const controller = viewer.scene.screenSpaceCameraController;
     controller.minimumZoomDistance = MIN_ZOOM_M;
     controller.maximumZoomDistance = MAX_ZOOM_M;
@@ -299,6 +360,24 @@ export function CesiumViewer({ stations, selectedWindow, layers, frame, referenc
     };
   }, []);
 
+  /* ---------------- 晨昏线：把场景时钟对齐到正在看的时刻 ---------------- */
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer || !ready) return;
+
+    // 惯性系下地球本体不跟着转（贴图恒为地固系），画晨昏线会和物体对不上，所以只在
+    // "万物都以地固系表达"的 ECEF 模式下开光照。
+    viewer.scene.globe.enableLighting = frame === "ecef";
+
+    // 太阳方向取自场景时钟，不取真实时间 —— 否则回放 7 月的计划会出现 11 月的晨昏线
+    const iso = selectedWindow?.startTime ?? referenceTime;
+    const ms = cursorMs ?? (iso ? Date.parse(iso) : Number.NaN);
+    if (Number.isFinite(ms)) {
+      viewer.clock.currentTime = Cesium.JulianDate.fromDate(new Date(ms));
+    }
+    viewer.scene.requestRender();
+  }, [ready, frame, cursorMs, selectedWindow, referenceTime]);
+
   /* ---------------- 地面站实体 ---------------- */
   useEffect(() => {
     const viewer = viewerRef.current;
@@ -315,7 +394,7 @@ export function CesiumViewer({ stations, selectedWindow, layers, frame, referenc
           color: Cesium.Color.fromCssColorString(station.color ?? "#4fa3c0"),
           outlineColor: Cesium.Color.fromCssColorString("#041419"),
           outlineWidth: 1,
-          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+          // 不再穿透地球显示，避免"站点其实在背面却以为在正面"
         },
         label: {
           text: station.name,
@@ -328,11 +407,30 @@ export function CesiumViewer({ stations, selectedWindow, layers, frame, referenc
           showBackground: true,
           backgroundColor: Cesium.Color.fromCssColorString("#0b1218b0"),
           pixelOffset: new Cesium.Cartesian2(0, -14),
-          disableDepthTestDistance: Number.POSITIVE_INFINITY,
         },
       });
     });
+
+    // 站点在球背面时，点会被球体挡住，但标签会"从球缘露出一截"，屏幕上就是半个 "STA-"。
+    // 每帧用椭球遮挡测试把背面站点的标签关掉，保证要么完整显示、要么不显示。
+    const scene = viewer.scene;
+    const showOn = new Cesium.ConstantProperty(true);
+    const showOff = new Cesium.ConstantProperty(false);
+    const syncLabelVisibility = () => {
+      const occluder = new Cesium.EllipsoidalOccluder(Cesium.Ellipsoid.WGS84, scene.camera.positionWC);
+      const time = viewer.clock.currentTime;
+      for (const entity of stationEntitiesRef.current) {
+        const position = entity.position?.getValue(time);
+        if (position && entity.label) {
+          entity.label.show = occluder.isPointVisible(position) ? showOn : showOff;
+        }
+      }
+    };
+    const removeVisibilityListener = scene.preRender.addEventListener(syncLabelVisibility);
     viewer.scene.requestRender();
+    return () => {
+      removeVisibilityListener();
+    };
   }, [stations, ready, toWorld]);
 
   /* ---------------- 选中窗口 -> 只取这一颗星的轨迹 ---------------- */
@@ -365,11 +463,7 @@ export function CesiumViewer({ stations, selectedWindow, layers, frame, referenc
     const draw = (points: TrackPoint[], fly: boolean) => {
       if (cancelled || points.length < 2) return;
 
-      const orbitPositions = points.map((point) =>
-        frame === "eci" && typeof point.x === "number"
-          ? new Cesium.Cartesian3(point.x * 1000, (point.y ?? 0) * 1000, (point.z ?? 0) * 1000)
-          : Cesium.Cartesian3.fromDegrees(point.lon, point.lat, point.alt * 1000),
-      );
+      const orbitPositions = points.map((point) => toScene(point));
       const groundPositions = points.map((point) => toWorld(point.lon, point.lat, 1000));
 
       if (layers.orbit) {
@@ -395,10 +489,7 @@ export function CesiumViewer({ stations, selectedWindow, layers, frame, referenc
           if (index % step !== 0) return;
           trackEntitiesRef.current.push(
             viewer.entities.add({
-              position:
-                frame === "eci" && typeof point.x === "number"
-                  ? new Cesium.Cartesian3(point.x * 1000, (point.y ?? 0) * 1000, (point.z ?? 0) * 1000)
-                  : Cesium.Cartesian3.fromDegrees(point.lon, point.lat, point.alt * 1000),
+              position: toScene(point),
               point: {
                 pixelSize: 3,
                 color: Cesium.Color.fromCssColorString("#8fd0e8").withAlpha(0.85),
@@ -430,13 +521,14 @@ export function CesiumViewer({ stations, selectedWindow, layers, frame, referenc
       const nearest = points.reduce((best, point) =>
         Math.abs(Date.parse(point.t) - startMs) < Math.abs(Date.parse(best.t) - startMs) ? point : best,
       points[0]);
-      const satellitePosition =
-        frame === "eci" && typeof nearest.x === "number"
-          ? new Cesium.Cartesian3(nearest.x * 1000, (nearest.y ?? 0) * 1000, (nearest.z ?? 0) * 1000)
-          : Cesium.Cartesian3.fromDegrees(nearest.lon, nearest.lat, nearest.alt * 1000);
+      const satellitePosition = toScene(nearest);
 
+      // "TBA - TO BE ASSIGNED" 这类占位名要带上编目号才能区分
+      const satelliteLabel = /TBA|TO BE ASSIGNED|UNKNOWN/i.test(selectedWindow.satellite)
+        ? selectedWindow.satellite + " #" + selectedWindow.satId
+        : selectedWindow.satellite;
       const satelliteEntity = viewer.entities.add({
-        name: selectedWindow.satellite,
+        name: satelliteLabel,
         position: satellitePosition,
           point: {
             pixelSize: 8,
@@ -463,51 +555,53 @@ export function CesiumViewer({ stations, selectedWindow, layers, frame, referenc
       trackEntitiesRef.current.push(satelliteEntity);
 
       let stationPosition: Cesium.Cartesian3 | null = null;
+      let stationEcef: Cesium.Cartesian3 | null = null;
       const station = stations.find((item) => item.name === selectedWindow.station);
       if (station) {
         stationPosition = toWorld(station.lon, station.lat, station.altM);
-        // 防御：站星连线若穿过地球（说明取到的不是同一颗星），宁可不画也不画错
-        if (distanceToEarthCenter(stationPosition, satellitePosition) > EARTH_MEAN_RADIUS_M) {
-          const beamEntity = viewer.entities.add({
-            name: "可见性波束",
-            polyline: {
-              positions: [stationPosition, satellitePosition],
-              width: 1,
-              // 直线的站星视线：不按测地线插值，否则 2 个点会被画成沿地表弯出去的弧
-              arcType: Cesium.ArcType.NONE,
-              material: new Cesium.PolylineDashMaterialProperty({
-                color: Cesium.Color.fromCssColorString("#61aa84").withAlpha(0.9),
-                dashLength: 10,
-              }),
-            },
-          });
-          beamEntityRef.current = beamEntity;
-          trackEntitiesRef.current.push(beamEntity);
-        }
+        stationEcef = Cesium.Cartesian3.fromDegrees(station.lon, station.lat, station.altM);
+        // 站星视线：卫星在地面站本地地平线以下时隐藏
+        const satelliteEcef = Cesium.Cartesian3.fromDegrees(nearest.lon, nearest.lat, nearest.alt * 1000);
+        const beamVisible = isAboveHorizon(stationEcef, satelliteEcef);
+        const beamEntity = viewer.entities.add({
+          name: "可见性波束",
+          show: beamVisible,
+          polyline: {
+            positions: [stationPosition, satellitePosition],
+            width: 1.6,
+            // 直线的站星视线：不按测地线插值，否则 2 个点会被画成沿地表弯出去的弧
+            arcType: Cesium.ArcType.NONE,
+            material: new Cesium.PolylineDashMaterialProperty({
+              color: Cesium.Color.fromCssColorString("#61aa84").withAlpha(0.95),
+              dashLength: 10,
+            }),
+            // 被地球挡住的部分用淡虚线兜底，站点转到球背面时也能看出方向
+            depthFailMaterial: new Cesium.PolylineDashMaterialProperty({
+              color: Cesium.Color.fromCssColorString("#61aa84").withAlpha(0.22),
+              dashLength: 6,
+            }),
+          },
+        });
+        beamEntityRef.current = beamEntity;
+        trackEntitiesRef.current.push(beamEntity);
       }
 
-      trackRef.current = { points, frame, stationPosition };
+      trackRef.current = { points, frame, stationPosition, stationEcef };
 
       if (fly) {
-        if (fixedToInertial) {
-          // 惯性系：直接框住整段轨道
-          const sphere = Cesium.BoundingSphere.fromPoints(orbitPositions);
-          viewer.camera.flyToBoundingSphere(sphere, {
-            duration: 1.2,
-            offset: new Cesium.HeadingPitchRange(0, Cesium.Math.toRadians(-55), sphere.radius * 2.6),
-          });
-        } else {
-          // 地固系：飞到卫星星下点上方，保证轨道弧段落在可见半球
-          viewer.camera.flyTo({
-            destination: Cesium.Cartesian3.fromDegrees(
-              nearest.lon,
-              Math.max(-55, Math.min(55, nearest.lat - 22)),
-              9.5e6,
-            ),
-            orientation: { heading: 0, pitch: Cesium.Math.toRadians(-72), roll: 0 },
-            duration: 1.4,
-          });
-        }
+        // 惯性系里卫星也是转回地固系画的，两种模式几何一致：
+        // 同时框住「地面站 + 卫星」，保证波束一定在画面里
+        const focus: Cesium.Cartesian3[] = [satellitePosition];
+        if (stationPosition) focus.push(stationPosition);
+        const sphere = Cesium.BoundingSphere.fromPoints(focus);
+        viewer.camera.flyToBoundingSphere(sphere, {
+          duration: 1.3,
+          offset: new Cesium.HeadingPitchRange(
+            0,
+            Cesium.Math.toRadians(-52),
+            Math.max(2.2e6, sphere.radius * 3.4),
+          ),
+        });
       }
       viewer.scene.requestRender();
     };
@@ -540,7 +634,7 @@ export function CesiumViewer({ stations, selectedWindow, layers, frame, referenc
     return () => {
       cancelled = true;
     };
-  }, [selectedWindow, layers.orbit, layers.subpoint, stations, ready, frame, toWorld, fixedToInertial]);
+  }, [selectedWindow, layers.orbit, layers.subpoint, stations, ready, frame, toWorld, toScene]);
 
   /* ---------------- 时间游标 -> 卫星/波束沿轨道移动 ---------------- */
   useEffect(() => {
@@ -548,7 +642,7 @@ export function CesiumViewer({ stations, selectedWindow, layers, frame, referenc
     const track = trackRef.current;
     if (!viewer || !track || cursorMs === null) return;
 
-    const position = sampleTrack(track.points, cursorMs, frame);
+    const position = sampleTrack(track.points, cursorMs, toScene);
     if (!position) return;
 
     if (satelliteEntityRef.current) {
@@ -557,9 +651,15 @@ export function CesiumViewer({ stations, selectedWindow, layers, frame, referenc
     const beam = beamEntityRef.current;
     if (beam?.polyline && track.stationPosition) {
       beam.polyline.positions = new Cesium.ConstantProperty([track.stationPosition, position]);
+      // 站点现在始终在地固系，地平线判断直接用测地法线 + 经纬高
+      const point = interpolateTrackPoint(track.points, cursorMs);
+      if (track.stationEcef && point) {
+        const satelliteEcef = Cesium.Cartesian3.fromDegrees(point.lon, point.lat, point.alt * 1000);
+        beam.show = isAboveHorizon(track.stationEcef, satelliteEcef);
+      }
     }
     viewer.scene.requestRender();
-  }, [cursorMs, frame, ready, selectedWindow]);
+  }, [cursorMs, frame, ready, selectedWindow, toScene]);
 
   return (
     <div className="relative h-full w-full">

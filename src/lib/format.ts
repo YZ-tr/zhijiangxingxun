@@ -107,11 +107,27 @@ export function fmtElapsed(ms: number): string {
 export const TASK_MIN_START_MS = Date.parse("2026-07-31T00:00:00Z");
 export const TASK_MAX_END_MS = Date.parse("2026-08-06T23:59:59Z");
 
-/** 把 (startUtc, horizonHours) 钳到赛题允许的时域内 */
+/** 把开始时间钳进赛题允许的时域；时长允许 1–720 h（结束时间由 effectiveEndMs 再夹一次） */
 export function clampTaskWindow(startUtc: string, horizonHours: number): { startUtc: string; horizonHours: number } {
   const parsed = Date.parse(startUtc);
-  const start = Math.min(Math.max(Number.isFinite(parsed) ? parsed : TASK_MIN_START_MS, TASK_MIN_START_MS), TASK_MAX_END_MS - 3600 * 1000);
-  const maxHours = Math.max(1, Math.floor((TASK_MAX_END_MS - start) / 3600000));
-  const hours = Math.min(Math.max(1, Math.round(horizonHours)), maxHours, 720);
+  const start = Math.min(
+    Math.max(Number.isFinite(parsed) ? parsed : TASK_MIN_START_MS, TASK_MIN_START_MS),
+    TASK_MAX_END_MS - 3600 * 1000,
+  );
+  const hours = Math.min(Math.max(1, Math.round(horizonHours)), 720);
   return { startUtc: new Date(start).toISOString(), horizonHours: hours };
+}
+
+/** 实际计算用的结束时刻：起点 + 时长，但不越过赛题时域上限 */
+export function effectiveEndMs(startUtc: string, horizonHours: number): number {
+  const start = Date.parse(startUtc);
+  const base = Number.isFinite(start) ? start : TASK_MIN_START_MS;
+  return Math.min(base + horizonHours * 3600 * 1000, TASK_MAX_END_MS);
+}
+
+/** 时长的人类可读写法：168 h -> 7 天 */
+export function horizonLabel(hours: number): string {
+  if (hours % 24 === 0) return hours / 24 + " 天";
+  if (hours > 24) return Math.floor(hours / 24) + " 天 " + (hours % 24) + " h";
+  return hours + " h";
 }

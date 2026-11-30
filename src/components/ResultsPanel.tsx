@@ -39,7 +39,7 @@ export function ResultsPanel() {
   };
 
   return (
-    <aside className="flex w-[400px] flex-none flex-col border-l border-line-strong bg-panel" aria-label="观测窗口结果">
+    <aside className="flex w-[384px] flex-none flex-col border-l border-line-strong bg-panel" aria-label="观测窗口结果">
       <div className="flex h-[34px] flex-none items-center gap-2 border-b border-line bg-panel-2 px-3">
         <span className="text-[12px] font-semibold tracking-[0.03em]">观测窗口</span>
         <span className="num text-[11px] text-faint">WINDOWS</span>

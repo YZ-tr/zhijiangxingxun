@@ -7,6 +7,9 @@ import { buildWindowDetail } from "../data/detail";
 import { SCORE_KEYS, SCORE_LABELS } from "../data/mock";
 import { fmtDateTimeIso, fmtDuration } from "../lib/format";
 
+/** 赛题：单次观测超过 240 s 按满分计，引擎也按这个上限裁剪观测区间 */
+const MAX_OBS_SECONDS = 240;
+
 /**
  * 详情抽屉：点击结果列表的行后从右侧滑出。
  * 分页架构下，详情只针对「已加载的当前行」派生（仰角曲线 / 得分构成），不额外拉全量。
@@ -92,7 +95,10 @@ export function WindowDetailDrawer() {
   }, [detail, constraints.minElevDeg]);
 
   const elevationOk = detail ? detail.maxElevDeg >= constraints.minElevDeg : false;
-  const dwellOk = item ? item.duration >= constraints.dwellS : false;
+  // 未排程的行 duration 是整段可见弧（可能上万秒），真正提交的观测会被引擎裁到 240 s，
+  // 所以展示与判定都按 min(窗口, 240) 算，避免出现"驻留 18943 s"这种数字。
+  const cappedDwell = item ? Math.min(item.duration, MAX_OBS_SECONDS) : 0;
+  const dwellOk = item ? cappedDwell >= constraints.dwellS : false;
   const scoreFloor = typeof windowFilters.minScore === "number" ? windowFilters.minScore : 0;
   const scoreOk = item ? item.score >= scoreFloor : false;
 
@@ -101,7 +107,7 @@ export function WindowDetailDrawer() {
   return (
     <section
       aria-label="选中窗口详情"
-      className="drawer-right fixed bottom-[32px] right-0 top-[54px] z-40 flex w-[440px] flex-col border-l border-line-strong bg-panel shadow-[-20px_0_46px_-24px_rgba(0,0,0,0.9)]"
+      className="drawer-right fixed bottom-[32px] right-0 top-[54px] z-40 flex w-[384px] flex-col border-l border-line-strong bg-panel shadow-[-20px_0_46px_-24px_rgba(0,0,0,0.9)]"
     >
       <div className="flex h-[34px] flex-none items-center gap-2 border-b border-line bg-panel-2 px-3">
         <span className="text-[12px] font-semibold tracking-[0.03em]">窗口详情</span>
@@ -125,7 +131,12 @@ export function WindowDetailDrawer() {
             <Meta label="编目号" value={item.satId} mono small />
             <Meta label="地面站" value={item.station} />
             <Meta label="开始时间" value={fmtDateTimeIso(item.startTime)} mono small />
-            <Meta label="驻留时长" value={fmtDuration(item.duration)} mono small />
+            <Meta
+              label={item.duration > MAX_OBS_SECONDS ? "观测时长（240 s 封顶）" : "观测时长"}
+              value={fmtDuration(cappedDwell) + (item.duration > MAX_OBS_SECONDS ? " / 窗口 " + fmtDuration(item.duration) : "")}
+              mono
+              small
+            />
             <Meta label="峰值仰角" value={detail.maxElevDeg.toFixed(1) + "°"} mono small />
             <Meta label="窗口 ID" value={item.id} mono small />
           </div>
@@ -170,7 +181,7 @@ export function WindowDetailDrawer() {
             <div className="grid grid-cols-2 gap-x-4 gap-y-[6px]">
               <CheckRow label="可见性" value="满足" ok />
               <CheckRow label="最小仰角" value={detail.maxElevDeg.toFixed(1) + "° ≥ " + constraints.minElevDeg + "°"} ok={elevationOk} />
-              <CheckRow label="驻留时长" value={item.duration + " s ≥ " + constraints.dwellS + " s"} ok={dwellOk} />
+              <CheckRow label="观测时长" value={cappedDwell + " s ≥ " + constraints.dwellS + " s"} ok={dwellOk} />
               <CheckRow label="得分下限" value={item.score.toFixed(1) + " ≥ " + scoreFloor} ok={scoreOk} />
             </div>
           </div>

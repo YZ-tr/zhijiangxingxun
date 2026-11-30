@@ -4,7 +4,7 @@ import { CesiumViewer } from "./CesiumViewer";
 
 /**
  * 中间上半部分：3D 场景。
- * CesiumJS 完全离线（baseLayer: false + EllipsoidTerrain），默认只有地球与地面站；
+ * CesiumJS 完全离线（随包 world.jpg 贴图 + EllipsoidTerrain），默认只有地球与地面站；
  * 选中窗口后才向后端拉这一颗星的轨迹。
  */
 export function ScenePane({ className }: { className?: string }) {
@@ -19,9 +19,10 @@ export function ScenePane({ className }: { className?: string }) {
   const task = useStore((state) => state.currentTask);
 
   const orbitLoaded = Boolean(selectedWindow);
-  // 惯性系以任务起始时刻的恒星时为基准（没有任务就退回当前时间）
-  const referenceTime = task?.startUtc ?? selectedWindow?.startTime ?? null;
-  const frameLabel = sceneFrame === "eci" ? "TEME 惯性系" : "ECEF 地固系";
+  // 惯性系把地球冻结在这个时刻的地固系上：优先用选中窗口的开始时刻，
+  // 这样观测那一刻星-站几何与真实地固系完全一致，只有轨道两端会随恒星时"扫动"。
+  const referenceTime = selectedWindow?.startTime ?? task?.startUtc ?? null;
+  const frameLabel = sceneFrame === "eci" ? "惯性系（地球冻结）" : "ECEF 地固系";
 
   return (
     <section className={"flex min-h-0 flex-col " + (className ?? "")} aria-label="3D 轨道场景">
@@ -30,7 +31,7 @@ export function ScenePane({ className }: { className?: string }) {
         <span className="tag-badge" data-tone={environment.tauri ? "ok" : "warn"}>
           CesiumJS 离线
         </span>
-        <span className="num text-[11px] text-faint">WGS-84 · {frameLabel} · 无在线底图</span>
+        <span className="num text-[11px] text-faint">WGS-84 · {frameLabel} · 离线贴图</span>
         <span className="flex-1" />
         <span className="num text-[11px] text-faint">
           {stations.length} 个地面站 · {orbitLoaded ? "1 条轨道（按需）" : "0 条轨道已加载"}
@@ -114,29 +115,31 @@ export function ScenePane({ className }: { className?: string }) {
           </span>
         </div>
 
-        <div className="absolute bottom-3 left-6 flex max-w-[60%] items-center gap-2 rounded-tool border border-line bg-[#0b1218]/85 px-2 py-1">
-          <span
-            className="h-[5px] w-[5px] flex-none rounded-full"
-            style={{ background: orbitLoaded ? "var(--color-accent)" : "var(--color-faint)" }}
-          />
-          <span className="truncate text-[11px] text-ink-2">
-            {selectedWindow
-              ? "按需轨道：" + selectedWindow.satellite + " · " + selectedWindow.station + " · 得分 " + selectedWindow.score.toFixed(1)
-              : "仅地球 + " + stations.length + " 个地面站（选中窗口后按需加载单目标轨道）"}
-            {sceneFrame === "eci" ? " · 惯性系视角：地球按恒星时自转" : ""}
-          </span>
-        </div>
-
-        <div className="absolute bottom-3 right-6 flex items-center gap-2">
-          <span className="num rounded-tool border border-line bg-[#0b1218]/85 px-1.5 py-[3px] text-[11px] text-faint">
+        {/* 底部两枚状态条放在同一行里：窄窗口（最小 1180 且抽屉展开时场景只有 ~460 px）下
+            左右各自绝对定位会互相压住文字，这里改成 flex 两端对齐，左侧超长自动省略。 */}
+        <div className="absolute inset-x-6 bottom-3 flex items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-2 rounded-tool border border-line bg-[#0b1218]/85 px-2 py-1">
+            <span
+              className="h-[5px] w-[5px] flex-none rounded-full"
+              style={{ background: orbitLoaded ? "var(--color-accent)" : "var(--color-faint)" }}
+            />
+            <span className="truncate text-[11px] text-ink-2">
+              {selectedWindow
+                ? "按需轨道：" + selectedWindow.satellite + " · " + selectedWindow.station + " · 得分 " + selectedWindow.score.toFixed(1)
+                : "仅地球 + " + stations.length + " 个地面站（选中窗口后按需加载单目标轨道）"}
+              {sceneFrame === "eci" ? " · 惯性系视角：地球冻结在观测时刻" : ""}
+            </span>
+          </div>
+          <span className="num flex-none rounded-tool border border-line bg-[#0b1218]/85 px-1.5 py-[3px] text-[11px] text-faint">
             {selectedWindow
               ? "窗口 " + selectedWindow.id + " · " + selectedWindow.startTime.slice(11, 16) + " UTC"
-              : "WGS-84 · " + (sceneFrame === "eci" ? "TEME" : "ECEF") + " · 视场 " + stations.length + " 目标站"}
+              : "WGS-84 · " + (sceneFrame === "eci" ? "INERTIAL" : "ECEF") + " · 视场 " + stations.length + " 目标站"}
           </span>
         </div>
 
-        {!orbitLoaded ? (
-          <div className="pointer-events-none absolute left-1/2 top-1/2 flex -translate-x-1/2 translate-y-[92px] flex-col items-center gap-1 text-center">
+        {/* 空场景提示：一旦载入了地面站/轨道，屏幕中央已经有站名标签，再叠这段文字就是文字压文字。 */}
+        {!orbitLoaded && stations.length === 0 ? (
+          <div className="pointer-events-none absolute inset-x-0 bottom-[46px] top-0 flex flex-col items-center justify-center gap-1 px-6 text-center">
             <span className="flex items-center gap-1.5 text-[11px] text-ink-2">
               <Crosshair size={12} className="text-muted" />
               离线地球 + 地面站

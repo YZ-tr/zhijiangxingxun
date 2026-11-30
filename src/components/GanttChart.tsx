@@ -89,7 +89,7 @@ export function GanttChart({ rows, stations, selected, cursorMs, onSelect, onScr
       animationDuration: 0,
       animationDurationUpdate: 0,
       // 网格边界都取整数，避免亚像素落点导致的 1px 抖动
-      grid: { left: 78, right: 16, top: 10, bottom: 40 },
+      grid: { left: 78, right: 30, top: 10, bottom: 40 },
       tooltip: {
         trigger: "item",
         backgroundColor: "#0f151b",

@@ -3,6 +3,13 @@ import { useStore } from "../store/useStore";
 import { cancelCalculation } from "../lib/backend";
 import { fmtElapsed, fmtNumber } from "../lib/format";
 
+/** 结果库里记录的排程策略 -> 中文短名 */
+const ALGORITHM_LABEL: Record<string, string> = {
+  balanced: "均衡",
+  coverage: "覆盖优先",
+  priority: "优先级优先",
+};
+
 /** 底部状态栏：计算进度 / 告警中心 / 日志开关 */
 export function StatusBar() {
   const calc = useStore((state) => state.calc);
@@ -68,7 +75,10 @@ export function StatusBar() {
       <div className="flex flex-none items-center gap-3">
         <span className="num hidden items-center gap-1.5 whitespace-nowrap text-[11px] text-muted min-[1280px]:flex" title={dbInfo?.dbPath ?? "尚未生成结果库"}>
           <i className="h-[5px] w-[5px] rounded-full" style={{ background: dbInfo ? "var(--color-ok)" : "var(--color-faint)" }} />
-          {dbInfo ? "结果库 " + fmtNumber(dbInfo.total) + " 条" : "无结果库"}
+          {dbInfo
+            ? "结果库 " + fmtNumber(dbInfo.total) + " 条" +
+              (dbInfo.algorithm ? " · " + (ALGORITHM_LABEL[dbInfo.algorithm] ?? dbInfo.algorithm) : "")
+            : "无结果库"}
         </span>
         <span className="flex items-center gap-1.5 whitespace-nowrap text-[11px] text-muted">
           <i

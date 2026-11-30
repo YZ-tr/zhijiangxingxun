@@ -1,8 +1,7 @@
-import { useEffect, useState } from "react";
+import { useMemo } from "react";
 import { Clock, X } from "lucide-react";
 import { useStore } from "../store/useStore";
-import { fmtDateTime, parseEngineTime, toEngineTime } from "../lib/format";
-import { SCORE_KEYS, SCORE_LABELS } from "../data/mock";
+import { effectiveEndMs, fmtDateTime, horizonLabel } from "../lib/format";
 import type { AdvancedConstraints } from "../types";
 
 type NumberFieldProps = {
@@ -46,31 +45,16 @@ export function ConstraintDrawer() {
   const setConstraints = useStore((state) => state.setConstraints);
   const resetConstraints = useStore((state) => state.resetConstraints);
   const setDrawer = useStore((state) => state.setDrawer);
-  const preset = useStore((state) => state.activePreset);
-  const weights = useStore((state) => state.activeWeightProfile);
   const setCalcOptions = useStore((state) => state.setCalcOptions);
   const task = useStore((state) => state.currentTask);
   const setTaskWindow = useStore((state) => state.setTaskWindow);
 
-  const calcOptions = task?.calcOptions ?? { stepSeconds: 60, maxSats: 0, illum: true, algorithm: "balanced" as const };
-  const [startDraft, setStartDraft] = useState(() => (task ? toEngineTime(task.startUtc).slice(0, 16) : ""));
-  const [startError, setStartError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (task) setStartDraft(toEngineTime(task.startUtc).slice(0, 16));
-  }, [task?.startUtc]);
-
-  const commitStart = () => {
-    const parsed = parseEngineTime(startDraft);
-    if (parsed === null) {
-      setStartError("格式应为 YYYY-MM-DD HH:mm（UTC）");
-      return;
-    }
-    setStartError(null);
-    setTaskWindow({ startUtc: new Date(parsed).toISOString() });
-  };
-
-  const endMs = task ? Date.parse(task.startUtc) + task.horizonHours * 3600 * 1000 : 0;
+  const calcOptions = task?.calcOptions ?? { stepSeconds: 10, maxSats: 0, illum: true, algorithm: "balanced" as const };
+  const startDate = task ? task.startUtc.slice(0, 10) : "";
+  const endMs = useMemo(
+    () => (task ? effectiveEndMs(task.startUtc, task.horizonHours) : 0),
+    [task?.startUtc, task?.horizonHours],
+  );
 
   const patch = (key: keyof AdvancedConstraints) => (value: number) => setConstraints({ [key]: value } as Partial<AdvancedConstraints>);
 
@@ -79,11 +63,10 @@ export function ConstraintDrawer() {
   return (
     <section
       aria-label="高级约束"
-      className="drawer-left fixed bottom-[32px] left-0 top-[54px] z-40 flex w-[340px] flex-col border-r border-line-strong bg-panel shadow-[20px_0_46px_-24px_rgba(0,0,0,0.9)]"
+      className="drawer-left fixed bottom-[32px] left-0 top-[54px] z-40 flex w-[300px] flex-col border-r border-line-strong bg-panel shadow-[20px_0_46px_-24px_rgba(0,0,0,0.9)]"
     >
       <div className="flex h-[34px] flex-none items-center gap-2 border-b border-line bg-panel-2 px-3">
         <span className="text-[12px] font-semibold tracking-[0.03em]">高级约束</span>
-        <span className="num truncate text-[11px] text-faint">{preset.name}</span>
         <span className="flex-1" />
         <button type="button" className="icon-btn" aria-label="关闭高级约束" onClick={() => setDrawer("constraints", false)}>
           <X size={13} />
@@ -99,32 +82,26 @@ export function ConstraintDrawer() {
           <div className="mb-2 flex items-center gap-1.5">
             <Clock size={11} className="text-primary" />
             <span className="text-[11px] tracking-[0.06em] text-faint">观测时域（UTC）</span>
-            <span className="num ml-auto text-[11px] text-ink-2">{task.horizonHours} h</span>
+            <span className="num ml-auto text-[11px] text-ink-2">{horizonLabel(task.horizonHours)}</span>
           </div>
           <label className="grid gap-1">
             <span className="field-label">
-              <span>开始时间</span>
-              <span className="field-unit">YYYY-MM-DD HH:mm</span>
+              <span>开始日期</span>
+              <span className="field-unit">UTC 00:00</span>
             </span>
             <input
+              type="date"
               className="tool-input"
-              value={startDraft}
-              spellCheck={false}
+              value={startDate}
+              min="2026-07-31"
+              max="2026-08-06"
               onChange={(event) => {
-                setStartDraft(event.target.value);
-                setStartError(null);
+                if (!event.target.value) return;
+                setTaskWindow({ startUtc: event.target.value + "T00:00:00.000Z" });
               }}
-              onBlur={commitStart}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  commitStart();
-                }
-              }}
-              aria-label="观测开始时间（UTC）"
+              aria-label="观测开始日期（UTC）"
             />
           </label>
-          {startError ? <p className="mt-1 text-[11px] text-danger">{startError}</p> : null}
           <div className="mt-2 flex items-center gap-1">
             {[48, 72, 144, 168].map((hours) => (
               <button
@@ -144,14 +121,14 @@ export function ConstraintDrawer() {
           </div>
           <NumberField
             label="观测时长"
-            unit="h"
+            unit="h（1–720，可任意）"
             value={task.horizonHours}
             min={1}
             max={720}
             step={1}
             onChange={(value) => setTaskWindow({ horizonHours: value })}
           />
-          <p className="num mt-1 text-[11px] leading-relaxed text-faint">结束：{fmtDateTime(endMs)}</p>
+          <p className="num mt-1 text-[11px] leading-relaxed text-faint">结束：{fmtDateTime(endMs)}（不越过赛题上限 08-06 23:59:59）</p>
         </div>
 
         <div className="grid grid-cols-2 gap-x-3 gap-y-3">
@@ -223,39 +200,19 @@ export function ConstraintDrawer() {
               ))}
             </div>
             <p className="mt-1 text-[11px] leading-relaxed text-faint">
-              三种策略共用同一次窗口搜索；引擎按所选策略调用对应的排程脚本。
+              三种策略共用同一次窗口搜索：覆盖率优先先保覆盖，优先级优先放弃低优换高分复测，均衡折中并留约 5% 站时余量。
             </p>
           </div>
           <p className="mt-1 text-[11px] leading-relaxed text-faint">
-            目标上限填 0 表示全部；10,000 颗 × 6 天 × 60 s 约 2 分钟，官方 20 s 网格约 3 分钟（8 进程并行）。
+            目标上限填 0 表示全部；10,000 颗 × 7 天 × 10 s 约 4 分钟（8 进程并行）。网格调粗能快一倍，但窗口边界会差几秒。
           </p>
         </div>
 
-        <div className="mt-4 border-t border-line pt-3">
-          <div className="mb-2 flex items-center gap-2">
-            <span className="text-[11px] tracking-[0.06em] text-faint">当前权重方案</span>
-            <span className="num text-[11px] text-ink-2">{weights.name}</span>
-          </div>
-          <div className="grid gap-[6px]">
-            {SCORE_KEYS.map((key, index) => {
-              const colors = ["var(--color-bar-1)", "var(--color-bar-2)", "var(--color-bar-3)", "var(--color-bar-4)"];
-              return (
-                <div key={key} className="grid grid-cols-[64px_minmax(0,1fr)_34px] items-center gap-2">
-                  <span className="text-[11px] text-ink-2">{SCORE_LABELS[key]}</span>
-                  <span className="relative h-[3px] bg-line">
-                    <i className="absolute left-0 top-0 h-full" style={{ width: weights.weights[key] + "%", background: colors[index] }} />
-                  </span>
-                  <span className="num text-right text-[11px] text-muted">{weights.weights[key]}%</span>
-                </div>
-              );
-            })}
-          </div>
-        </div>
       </div>
 
       <div className="flex flex-none items-center gap-2 border-t border-line bg-panel-2 px-3 py-2">
         <button type="button" className="btn h-[26px]" onClick={resetConstraints}>
-          复位为预设默认
+          恢复默认约束
         </button>
         <span className="flex-1" />
         <button type="button" className="btn h-[26px]" data-variant="primary" onClick={() => setDrawer("constraints", false)}>

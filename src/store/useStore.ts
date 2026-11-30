@@ -22,7 +22,7 @@ import type {
   WindowData,
   WindowFilters,
 } from "../types";
-import { EPOCH_UTC, taskPresets, weightProfiles } from "../data/mock";
+import { taskPresets, weightProfiles } from "../data/mock";
 import { clampTaskWindow } from "../lib/format";
 
 export type DrawerKey = "constraints" | "detail" | "logs" | "alerts";
@@ -87,9 +87,9 @@ function makeTask(name: string): TaskConfig {
     updatedAt: now,
     status: "draft",
     filePaths: emptyTaskFiles(),
-    startUtc: new Date(EPOCH_UTC).toISOString(),
-    horizonHours: 144,
-    calcOptions: { stepSeconds: 60, maxSats: 0, illum: true, algorithm: "balanced" },
+    startUtc: "2026-07-31T00:00:00.000Z",
+    horizonHours: 168,
+    calcOptions: { stepSeconds: 10, maxSats: 0, illum: true, algorithm: "balanced" },
     dbPath: null,
     totalWindows: 0,
     scheduledWindows: 0,
@@ -156,7 +156,7 @@ export interface PlannerStore {
   environment: EnvironmentInfo;
 
   /* 任务生命周期 */
-  createNewTask: () => void;
+  createNewTask: (name?: string) => void;
   loadTask: (task: TaskConfig) => void;
   exitWorkspace: () => void;
   setTaskName: (name: string) => void;
@@ -262,9 +262,9 @@ export const useStore = create<PlannerStore>()((set) => ({
 
   /* ---------------- 任务生命周期 ---------------- */
 
-  createNewTask: () =>
+  createNewTask: (name) =>
     set((state) => {
-      const task = makeTask("未命名观测任务");
+      const task = makeTask(name?.trim() || "未命名观测任务");
       return {
         currentTask: task,
         isInWorkspace: true,

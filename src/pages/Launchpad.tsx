@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Database, FileText, Plus, RefreshCw, Satellite, Trash2 } from "lucide-react";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { TASK_STATUS_LABEL, TASK_STATUS_TONE, deleteSavedTask, getSavedTasks } from "../lib/tasks";
@@ -15,6 +15,20 @@ export function Launchpad() {
   const [tasks, setTasks] = useState<TaskConfig[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<TaskConfig | null>(null);
+  const [nameDraft, setNameDraft] = useState<string | null>(null);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+
+  const openCreateDialog = () => {
+    const next = "观测任务 " + ((tasks?.length ?? 0) + 1);
+    setNameDraft(next);
+    window.setTimeout(() => nameInputRef.current?.select(), 0);
+  };
+
+  const confirmCreate = () => {
+    if (nameDraft === null) return;
+    createNewTask(nameDraft.trim());
+    setNameDraft(null);
+  };
 
   const refresh = useCallback(async () => {
     try {
@@ -71,7 +85,7 @@ export function Launchpad() {
                 <RefreshCw size={12} />
                 刷新
               </button>
-              <button type="button" className="btn h-[34px] px-4" data-variant="primary" onClick={createNewTask}>
+              <button type="button" className="btn h-[34px] px-4" data-variant="primary" onClick={openCreateDialog}>
                 <Plus size={14} />
                 新建观测任务
               </button>
@@ -92,7 +106,7 @@ export function Launchpad() {
           </div>
 
           {tasks === null ? <SkeletonGrid /> : null}
-          {tasks !== null && tasks.length === 0 ? <EmptyState onCreate={createNewTask} /> : null}
+          {tasks !== null && tasks.length === 0 ? <EmptyState onCreate={openCreateDialog} /> : null}
           {tasks !== null && tasks.length > 0 ? (
             <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
               {tasks.map((task) => (
@@ -107,6 +121,49 @@ export function Launchpad() {
           ) : null}
         </div>
       </div>
+
+      {nameDraft !== null ? (
+        <div className="fixed inset-0 z-50 grid place-items-center bg-black/60 px-4" role="dialog" aria-modal="true" aria-label="新建观测任务">
+          <div className="w-full max-w-[420px] rounded-panel border border-line-strong bg-panel shadow-[0_24px_60px_-24px_rgba(0,0,0,0.9)]">
+            <div className="flex items-center gap-2 border-b border-line px-3 py-2.5">
+              <Plus size={14} className="text-primary" />
+              <span className="text-[13px] font-semibold text-ink">新建观测任务</span>
+            </div>
+            <div className="px-3 py-3">
+              <label className="grid gap-1">
+                <span className="field-label">
+                  <span>任务名称</span>
+                  <span className="field-unit">进入工作区后可再改名</span>
+                </span>
+                <input
+                  ref={nameInputRef}
+                  className="tool-input"
+                  value={nameDraft}
+                  autoFocus
+                  spellCheck={false}
+                  onChange={(event) => setNameDraft(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      confirmCreate();
+                    }
+                    if (event.key === "Escape") setNameDraft(null);
+                  }}
+                  aria-label="任务名称"
+                />
+              </label>
+            </div>
+            <div className="flex items-center justify-end gap-2 border-t border-line px-3 py-2">
+              <button type="button" className="btn h-[28px]" onClick={() => setNameDraft(null)}>
+                取消
+              </button>
+              <button type="button" className="btn h-[28px]" data-variant="primary" onClick={confirmCreate} disabled={!nameDraft.trim()}>
+                创建任务
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       <ConfirmDialog
         open={pendingDelete !== null}

@@ -53,6 +53,8 @@ export interface DbInfo {
   maxScore: number;
   stations: number;
   mode: string;
+  /** 生成这份结果用的排程策略：balanced / coverage / priority（旧库可能为空） */
+  algorithm?: string;
   generatedAt: string;
 }
 
@@ -278,7 +280,7 @@ export interface LogEntry {
   message: string;
 }
 
-/** 3D 场景坐标系：地固系（ECEF）/ 惯性系（TEME，地心为原点） */
+/** 3D 场景坐标系：地固系（ECEF）/ 惯性系（GCRS，地心为原点） */
 export type SceneFrame = "ecef" | "eci";
 
 export interface SceneLayers {
