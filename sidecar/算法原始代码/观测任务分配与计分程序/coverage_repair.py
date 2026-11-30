@@ -299,8 +299,18 @@ def main(argv=None):
               f"超过 3 次 {final['over_3']}")
     out = args.out or os.path.join(os.path.dirname(args.schedule), "schedule_覆盖优先.csv")
     write_schedule(out, rep.active_tasks(), epoch)
+    # 这一行任何模式下都打印：调用方（三个入口脚本 / 引擎）据此知道自检为什么没过，
+    # 否则 --quiet 下只剩一个退出码 1，无法定位。
+    print(f"[补洞自检] 覆盖 {final['covered']:,} 观测 {final['tasks']:,} "
+          f"得分 {final['score']:,.1f} 新增 {rep.inserted:,} | 时长越界 {final['bad_duration']} "
+          f"窗口越界 {final['bad_window']} 30s违规 {final['bad_switch']} "
+          f"48h违规 {final['bad_48h']} 超过3次 {final['over_3']}", flush=True)
     print(f"输出: {out}")
-    return 0 if final["bad_duration"] == final["bad_window"] == final["bad_switch"] == final["bad_48h"] == final["over_3"] == 0 else 1
+    # "单目标超过 3 次"是内部策略上限，赛题并不限制，不能拿它判失败；
+    # 只把四项真正的硬约束（时长 / 窗口包含 / 30 s 切换 / 48 h）当退出码。
+    hard_ok = (final["bad_duration"] == final["bad_window"] == final["bad_switch"]
+               == final["bad_48h"] == 0)
+    return 0 if hard_ok else 1
 
 
 if __name__ == "__main__":

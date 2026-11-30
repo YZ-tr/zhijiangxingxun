@@ -174,6 +174,11 @@ def main(argv=None):
     if not os.path.exists(args.windows):
         sys.exit(f"[balanced] 找不到窗口表: {args.windows}")
 
+    # 子进程用 cwd=HERE 跑（脚本旁边取依赖），所以传给子进程的路径必须是绝对的，
+    # 否则用户在别的目录用相对路径调用时，子进程会找不到 windows.csv。
+    args.windows = os.path.abspath(args.windows)
+    args.out = os.path.abspath(args.out)
+
     py = sys.executable
     t0 = time.perf_counter()
     # 中间文件直接放在输出目录（引擎传入的 --out 目录一定可写），不写算法目录。
@@ -197,8 +202,8 @@ def main(argv=None):
              "--schedule", base, "--windows", args.windows, "--out", improved])
 
         print(f"[balanced] 阶段 3/4：{args.levels} 优先补洞（保留低优覆盖）", flush=True)
-        # 补洞是"尽力而为"：若该阶段自检不通过（窗口/时长/间隔越界），
-        # 就保留上一阶段的计划继续，不要把整个排程判失败。
+        # 补洞是"尽力而为"：自检（窗口/时长/间隔）只要有一条不满足就返回 1，
+        # 但计划通常仍然可用，保留上一阶段继续，别把前面几十秒的结果丢掉。
         rc = subprocess.run(
             [py, os.path.join(HERE, "coverage_repair.py"),
              "--schedule", improved, "--windows", args.windows,
@@ -226,9 +231,11 @@ def main(argv=None):
           f"得分 {st['score']:,.1f}", flush=True)
     print(f"[balanced] 校验: 时长 {st['bad_dur']}, 窗口 {st['bad_window']}, "
           f"30s {st['bad_switch']}, 48h {st['bad_48']}, >3次 {st['over_3']}", flush=True)
+    if st["over_3"]:
+        # 赛题没有"单目标最多 3 次"的限制，这只是内部策略上限，命中不算违规
+        print(f"[balanced] 提示：{st['over_3']} 颗目标观测超过 3 次（内部上限，赛题不限制）", flush=True)
     print(f"[balanced] 完成，耗时 {time.perf_counter() - t0:.1f}s", flush=True)
-    ok = all(st[k] == 0 for k in ("bad_dur", "bad_window", "bad_switch",
-                                  "bad_48", "over_3"))
+    ok = all(st[k] == 0 for k in ("bad_dur", "bad_window", "bad_switch", "bad_48"))
     return 0 if ok else 1
 
 
