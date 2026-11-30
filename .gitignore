@@ -25,6 +25,11 @@ sidecar/**/windows_*.csv
 *.db
 %TEMP%/
 
+# 本地调试产物（截图 / 日志，不入库）
+docs/selftest/
+dev.log
+*.log
+
 # 打包产物
 *.exe
 *.msi

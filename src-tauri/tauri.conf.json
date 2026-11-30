@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Satellite Observation Planner",
-  "version": "0.1.0-beta.9",
+  "version": "0.1.0-beta.19",
   "identifier": "com.kaiyun.satobs.planner",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -52,6 +52,9 @@
       "../sidecar/算法原始代码/卫星可见窗口搜索程序/中优先级目标.txt": "sidecar/算法原始代码/卫星可见窗口搜索程序/中优先级目标.txt",
       "../sidecar/算法原始代码/卫星可见窗口搜索程序/低优先级目标.txt": "sidecar/算法原始代码/卫星可见窗口搜索程序/低优先级目标.txt",
       "../sidecar/算法原始代码/观测任务分配与计分程序/均衡.py": "sidecar/算法原始代码/观测任务分配与计分程序/均衡.py",
+      "../sidecar/算法原始代码/观测任务分配与计分程序/覆盖优先.py": "sidecar/算法原始代码/观测任务分配与计分程序/覆盖优先.py",
+      "../sidecar/算法原始代码/观测任务分配与计分程序/优先级优先.py": "sidecar/算法原始代码/观测任务分配与计分程序/优先级优先.py",
+      "../sidecar/算法原始代码/观测任务分配与计分程序/interface_common.py": "sidecar/算法原始代码/观测任务分配与计分程序/interface_common.py",
       "../sidecar/算法原始代码/观测任务分配与计分程序/optimize_schedule.py": "sidecar/算法原始代码/观测任务分配与计分程序/optimize_schedule.py",
       "../sidecar/算法原始代码/观测任务分配与计分程序/improve_schedule.py": "sidecar/算法原始代码/观测任务分配与计分程序/improve_schedule.py",
       "../sidecar/算法原始代码/观测任务分配与计分程序/coverage_repair.py": "sidecar/算法原始代码/观测任务分配与计分程序/coverage_repair.py"
