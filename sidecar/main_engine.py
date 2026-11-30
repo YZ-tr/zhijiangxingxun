@@ -238,8 +238,9 @@ def stream_command(command: list[str], on_line) -> int:
 
 
 def score_fraction(dwell_s: float) -> float:
-    if dwell_s <= 120.0:
-        return 0.6
+    if dwell_s < 120.0:
+        # 赛题：有效时长 <120 s 判硬错误，单条 0 分（不是 0.6）
+        return 0.0
     if dwell_s >= 240.0:
         return 1.0
     return 0.6 + 0.4 * (dwell_s - 120.0) / 120.0
@@ -304,7 +305,7 @@ def enforce_constraints(
         )
     )
     kept_station: dict[str, list[tuple[float, float]]] = {}
-    kept_sat: dict[str, list[float]] = {}
+    kept_sat: dict[str, list[tuple[float, float]]] = {}
     dropped: list[tuple[int]] = []
     reason = {"overlap": 0, "gap": 0, "cooldown": 0}
 
@@ -325,15 +326,17 @@ def enforce_constraints(
             reason["gap" if conflicts and conflicts[0][1] + guard_s > start and conflicts[0][0] < end else "overlap"] += 1
             continue
 
-        # 同星：48 h 冷却（跨站也算）
-        starts = kept_sat.setdefault(sat_id, [])
-        if any(abs(start - other) < cooldown_s for other in starts):
+        # 同星：48 h 冷却（跨站也算）。赛题口径是「相邻两次观测的间隔」，
+        # 按 结束 → 开始 判：上一次观测结束到下一次观测开始至少 48 h。
+        spans = kept_sat.setdefault(sat_id, [])
+        if any(not (end + cooldown_s <= other_start or start >= other_end + cooldown_s)
+               for other_start, other_end in spans):
             dropped.append((window_id,))
             reason["cooldown"] += 1
             continue
 
         intervals.append((start, end))
-        starts.append(start)
+        spans.append((start, end))
 
     if dropped:
         connection.executemany("UPDATE windows SET scheduled = 0 WHERE id = ?", dropped)
@@ -428,7 +431,6 @@ def ingest(connection: sqlite3.Connection, windows_csv: str, schedule_csv: str, 
             except ValueError:
                 points = 0.0
             score = round(points * score_fraction(min(duration, 240)), 3)
-            max_score = max(max_score, score)
 
             scheduled = 0
             obs_start = start_epoch
@@ -455,6 +457,10 @@ def ingest(connection: sqlite3.Connection, windows_csv: str, schedule_csv: str, 
                     obs_end = min(obs_end, obs_start + int(args.max_obs_seconds))
                 duration = int(round(obs_end - obs_start))
                 start_epoch = obs_start
+                # 得分必须按"实际提交的观测时长"算：按整段可见弧算会把 164 s 窗口里
+                # 只拍 120 s 的任务记成 0.75 分档，导出报告的原始分要虚高 30% 以上。
+                score = round(points * score_fraction(min(duration, 240)), 3)
+            max_score = max(max_score, score)  # 未排程窗口按整段可见弧估分，仅用于分档展示
 
             batch.append((index, sat_id, satellite, station, iso_utc(start_epoch), duration, score, scheduled))
             if len(batch) >= args.batch_size:
@@ -510,10 +516,16 @@ def main() -> int:
     parser.add_argument("--low-priority", default=None, help="导入的低优先级目标清单")
     parser.add_argument("--start", default="2026-08-01 00:00:00", help="观测起点 UTC")
     parser.add_argument("--end", default="2026-08-02 00:00:00", help="观测终点 UTC")
-    parser.add_argument("--step", type=float, default=60.0, help="时间网格（秒），20=精度版，60=快速版")
+    parser.add_argument("--step", type=float, default=10.0, help="时间网格（秒），10=精度版（默认），60=快速版（边界误差可达数秒）")
     parser.add_argument("--max-sats", type=int, default=0, help="只算前 N 颗（0=全部）")
     parser.add_argument("--jobs", type=int, default=0, help="窗口搜索并行进程数（0=自动）")
     parser.add_argument("--no-illum", action="store_true", help="关闭光照约束（更快，但不符合官方口径）")
+    parser.add_argument(
+        "--edge-margin",
+        type=float,
+        default=10.0,
+        help="窗口两端向内收缩的秒数（安全余量，默认 10；贴近几何边界排程一旦窗口算窄就会判硬错误）",
+    )
     parser.add_argument(
         "--max-per-station",
         type=int,
@@ -576,7 +588,8 @@ def main() -> int:
 
         scripts_root = copy_scripts(root, work_dir0)
         search_script = find_script(scripts_root, SEARCH_SCRIPT)
-        planner_script = find_script(scripts_root, PLANNER_SCRIPT)
+        # 必须按选中的策略脚本找（原来是写死的 PLANNER_SCRIPT，等价于永远跑均衡.py）
+        planner_script = find_script(scripts_root, planner_name)
         if not search_script or not planner_script:
             raise RuntimeError("复制算法脚本失败：" + scripts_root)
 
@@ -621,6 +634,7 @@ def main() -> int:
         log("本次运行脚本副本：%s" % scripts_root)
         log("数据文件：%s" % data_dir)
         log("观测时域：%s → %s UTC，网格 %.0f s%s" % (args.start, args.end, args.step, "" if args.no_illum else "，含光照约束"))
+        log("窗口两端内缩：%.0f s（观测区间始终落在窗口内部，留出边界容差）" % args.edge_margin)
         log("排程策略：%s（%s）" % (args.algorithm, planner_name))
         log("地面站：%d 个；目标：%s" % (len(stations), "全部" if args.max_sats <= 0 else "前 %d 颗" % args.max_sats))
 
@@ -639,7 +653,7 @@ def main() -> int:
             "--min-dur",
             "1",
             "--edge-margin",
-            "0",
+            str(args.edge_margin),
             "--fast",
             "--jobs",
             str(args.jobs),
@@ -714,7 +728,7 @@ def main() -> int:
                     break
             if any(key in text for key in ("覆盖目标", "总得分", "任务", "再插入", "尾部加长", "完成", "写入", "输出")):
                 log(text, "info")
-            elif any(key in text for key in ("校验", "违规", "越界", "警告")):
+            elif any(key in text for key in ("校验", "违规", "越界", "警告", "自检")):
                 log(text, "warn")
             elif any(key in text for key in ("Traceback", "Error", "Exception", "错误", "失败")):
                 log(text, "error")

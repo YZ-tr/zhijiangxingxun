@@ -1036,6 +1036,21 @@ def main():
                   f"{'_illum' if args.illum else ''}.csv")
     cols = ["sat_id", "sat_name", "level", "points", "station",
             "start_time", "end_time", "dur_s"]
+    # 时间戳只精确到秒：起点向上取整、终点向下取整，
+    # 保证写出去的窗口一定是真实窗口的子集。
+    # 否则 119.3 s 的窗口会写成 120 s，规划把 120 s 观测贴到窗口外 0.7 s，
+    # 评判时就是一条窗口越界（硬错误）。
+    quantized = []
+    for i, sid, t_a, t_b, _dur in rows:
+        a_q = math.ceil(t_a - 1e-9)
+        b_q = math.floor(t_b + 1e-9)
+        d_q = b_q - a_q
+        if d_q < max(1.0, args.min_dur):
+            continue
+        quantized.append((i, sid, a_q, b_q, d_q))
+    rows = quantized
+    if not rows:
+        sys.exit("窗口按秒取整后为空，请减小 --min-dur 或 --edge-margin")
     with open(out, "w", encoding="utf-8-sig", newline="") as fh:
         writer = csv.writer(fh)
         writer.writerow(cols)

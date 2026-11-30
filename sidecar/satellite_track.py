@@ -72,7 +72,14 @@ def main() -> int:
         return fail("TLE 解析为空：" + tle_path)
 
     def norm_catalog(value: str) -> str:
-        return str(value).strip().upper().rstrip("U")
+        """编目号归一化：08146 / 8146 / 'A9999' 都统一成解码后的整数串。
+        窗口表里存的是去掉前导零的 '8146'，而 TLE 字段是 '08146'，
+        直接字符串比较会匹配不上，退化成同名匹配（同名碎片有很多颗）。"""
+        text = str(value).strip().upper().rstrip("U")
+        try:
+            return str(sas.decode_catalog(text))
+        except Exception:
+            return text
 
     wanted_cat = norm_catalog(args.cat) if args.cat else ""
     wanted = args.name.strip().lower()
@@ -88,7 +95,7 @@ def main() -> int:
             if entry[1].strip().lower() == wanted:
                 chosen = entry
                 break
-    if chosen is None:
+    if chosen is None and not wanted_cat:
         for entry in tles:
             name = entry[1].strip().lower()
             if wanted and (wanted in name or name in wanted):
@@ -112,7 +119,17 @@ def main() -> int:
         count = max(2, min(int(args.max_points), int(span / step) + 1))
         delta = span / (count - 1)
 
-        satellite = EarthSatellite(sas.sanitise(line1, number), sas.sanitise(line2, number), name, timescale)
+        # Alpha-5 编目号（如 T0280 = 270280）解码后是 6 位数；
+        # search_all_stars.sanitise 会把它塞进 5 字符的编目字段，导致整行错位、传播出 NaN。
+        # 所以先用原始 TLE 构造，失败再用「5 位以内」的编目号兜底。
+        safe_number = number % 100000 if number >= 100000 else max(0, number)
+        try:
+            satellite = EarthSatellite(line1, line2, name, timescale)
+            satellite.at(timescale.utc(2026, 8, 1))
+        except Exception:
+            satellite = EarthSatellite(
+                sas.sanitise(line1, safe_number), sas.sanitise(line2, safe_number), name, timescale
+            )
         t0 = timescale.utc(start.year, start.month, start.day, start.hour, start.minute, start.second)
         t = timescale.tt_jd(t0.tt + np.arange(count) * delta / 86400.0)
         geocentric = satellite.at(t)
@@ -122,6 +139,9 @@ def main() -> int:
         lats = np.asarray(subpoint.latitude.degrees)
         lons = np.asarray(subpoint.longitude.degrees)
         alts = np.asarray(subpoint.elevation.km)
+
+        if not (np.isfinite(lats).all() and np.isfinite(lons).all() and np.isfinite(alts).all()):
+            return fail("该目标的 TLE 无法传播（可能是占位符或过期根数）：" + args.name)
 
         points = []
         for index in range(count):
@@ -138,7 +158,8 @@ def main() -> int:
                     "z": round(float(inertial_km[2][index]), 3),
                 }
             )
-        print(json.dumps({"ok": True, "name": name, "points": points}, ensure_ascii=False))
+        # allow_nan=False：宁可报错，也不要把 NaN 写进 JSON（前端解析会直接失败）
+        print(json.dumps({"ok": True, "name": name, "points": points}, ensure_ascii=False, allow_nan=False))
         return 0
     except Exception as error:
         import traceback
