@@ -104,6 +104,21 @@ def main():
         prev_end[st] = t[3]
     print(f"压实：移动 {moved:,} 条，累计前移 {total_shift/3600:.1f} 站·小时")
 
+    # 压实可能把单次观测目标推到窗口尾部之后，必须再截一次
+    trim2 = 0
+    keep2 = []
+    for t in tasks:
+        if t[2] > t[6] + 1e-6 or t[3] > t[7] + 1e-6:
+            t[3] = min(t[3], t[7])
+            t[4] = t[3] - t[2]
+            if t[4] < D - 1e-6:
+                continue
+            trim2 += 1
+        keep2.append(t)
+    tasks = keep2
+    if trim2:
+        print(f"压实后越窗纠正：{trim2:,} 条截回窗口内")
+
     # ---- 重建时间轴 ----
     tl = collections.defaultdict(lambda: ([], []))
     for st, sid, a, b, d, pt, _wa, _wb in tasks:
@@ -199,6 +214,47 @@ def main():
                 t[4] = new_d
                 ext_cnt += 1
     print(f"尾部加长：{ext_cnt:,} 条延长，得分 +{ext_gain:,.1f}")
+
+    # ---- 48h 修复：加长会把前一条顶到下一次观测，按结束→开始口径收口 ----
+    by_target = collections.defaultdict(list)
+    for t in tasks:
+        by_target[t[1]].append(t)
+    trim48 = drop48 = 0
+    for sid, lst in by_target.items():
+        lst.sort(key=lambda t: t[2])
+        kept = [lst[0]]
+        for q in lst[1:]:
+            p = kept[-1]
+            if q[2] - p[3] < COOLDOWN - 1e-6:
+                new_end = q[2] - COOLDOWN
+                if new_end - p[2] >= D - 1e-6:
+                    p[3] = new_end
+                    p[4] = new_end - p[2]
+                    trim48 += 1
+                else:
+                    drop48 += 1
+                    continue
+            kept.append(q)
+        by_target[sid] = kept
+    if trim48 or drop48:
+        keep_ids = {id(t) for lst in by_target.values() for t in lst}
+        tasks = [t for t in tasks if id(t) in keep_ids]
+    print(f"48h 修复：截短 {trim48:,} 条，剔除 {drop48:,} 条")
+
+    # 最终硬上限：同一目标最多 3 次（填缝/替换可能绕过阶段二上限）
+    by_sat_cap = collections.defaultdict(list)
+    for t in tasks:
+        by_sat_cap[t[1]].append(t)
+    over3 = 0
+    capped = []
+    for sid, lst in by_sat_cap.items():
+        if len(lst) > 3:
+            over3 += len(lst) - 3
+            lst = sorted(lst, key=lambda t: (-t[5], -t[4], t[2]))[:3]
+        capped.extend(lst)
+    tasks = capped
+    if over3:
+        print(f"3 次上限修复：剔除 {over3:,} 条超额观测")
 
     # ---- 校验与统计 ----
     tasks.sort(key=lambda t: (t[0], t[2]))

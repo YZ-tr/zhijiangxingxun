@@ -43,11 +43,12 @@ for _stream in (sys.stdout, sys.stderr):
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SEARCH_SCRIPT = "search_all_stars.py"
-# 三种排程策略各一个脚本（按 --algorithm 分派）
+# 四种排程策略各一个脚本（按 --algorithm 分派）
 PLANNER_SCRIPTS = {
     "coverage": "覆盖优先.py",
     "priority": "优先级优先.py",
     "balanced": "均衡.py",
+    "aggressive": "激进.py",
 }
 PLANNER_SCRIPT = PLANNER_SCRIPTS["balanced"]
 
@@ -269,6 +270,108 @@ def count_lines(path: str) -> int:
     return total
 
 
+def run_env_package(args, stations, planner_name: str, work_dir: str, started: float) -> int:
+    """使用内置「观测排程环境改造」预计算方案写结果库。
+
+    该交付包固定覆盖 2026-07-31..2026-08-06，四层环境约束（EOP/固体潮、
+    轨道余量/峰切、ERA5 天气、月球杂光）已完成；这里只消费其最终窗口与排程，
+    避免在 App 内再次下载天气或重算 713k 窗口。
+    """
+    env_root = os.path.join(HERE, "earth_dynamics")
+    env_dir = os.path.join(env_root, "env")
+    manifest_path = os.path.join(env_root, "MANIFEST.json")
+    windows_csv = os.path.join(env_dir, "windows_env_min1.csv")
+    schedule_csv = os.path.join(env_dir, "schedule_env.csv")
+    plan_json = os.path.join(env_dir, "方案_env.json")
+    scenario_start = parse_utc("2026-07-31 00:00:00")
+    scenario_end = parse_utc("2026-08-06 23:59:59")
+
+    if not all(os.path.exists(path) for path in (windows_csv, schedule_csv, plan_json)):
+        raise FileNotFoundError(
+            "内置环境约束包不完整，缺少 windows_env_min1.csv / schedule_env.csv / 方案_env.json"
+        )
+
+    request_start = parse_utc(args.start)
+    request_end = parse_utc(args.end)
+    if abs(request_start - scenario_start) > 1.0 or request_end < scenario_end - 1.0:
+        raise RuntimeError(
+            "环境约束包固定覆盖 2026-07-31 00:00:00 → 2026-08-06 23:59:59 UTC；"
+            "当前任务时域不匹配。请把任务时域改回该区间，或关闭“地球动力学/环境约束”。"
+        )
+    if args.tle or args.stations or args.high_priority or args.mid_priority or args.low_priority:
+        log(
+            "环境约束包固定使用包内轨道/10 站/优先级；已忽略本次导入的 TLE/站址/优先级文件。",
+            "warn",
+        )
+    if args.max_sats > 0:
+        log("环境约束包是整场景方案，已忽略“目标上限”；按包内全部目标输出。", "warn")
+    if args.algorithm != "balanced":
+        log("环境约束包固定使用 balanced，已忽略当前排程策略选择。", "warn")
+    if args.no_illum:
+        log("环境约束包固定含光照约束，已忽略“关闭光照”。", "warn")
+
+    # 包内 10 站是固定场景；不能拿 App 里可能被替换的自定义站址来映射。
+    env_stations = read_stations(os.path.join(env_root, "站址.txt"))
+    if env_stations:
+        stations = env_stations
+
+    log("已启用内置环境约束包：EOP/固体潮 → 轨道余量/峰切 → ERA5 天气 → 月球杂光")
+    log("模式：预计算方案（固定 2026-07-31..08-06，10 站）")
+    log("窗口表：%s" % windows_csv)
+    log("排程表：%s" % schedule_csv)
+    progress(8300, 100)
+
+    connection = open_db(args.out_db)
+    summary = ingest(connection, windows_csv, schedule_csv, stations, args)
+    meta = {
+        "total_windows": str(summary["total"]),
+        "scheduled_windows": str(summary["scheduled"]),
+        "max_score": str(summary["max_score"]),
+        "stations": str(len(stations)),
+        "source_windows": os.path.basename(windows_csv),
+        "source_schedule": os.path.basename(schedule_csv),
+        "algorithm": args.algorithm,
+        "planner_script": planner_name,
+        "runs_dir": env_root,
+        "start": args.start,
+        "end": args.end,
+        "step": str(args.step),
+        "illum": "1",
+        "earth_dynamics": "1",
+        "env_package": "观测排程环境改造",
+        "env_mode": "precomputed",
+        "env_windows": os.path.relpath(windows_csv, env_root),
+        "env_schedule": os.path.relpath(schedule_csv, env_root),
+        "generated_at": dt.datetime.now(tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "engine_seconds": "%.1f" % (time.perf_counter() - started),
+        "mode": "real",
+    }
+    connection.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)", list(meta.items()))
+    connection.commit()
+    connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    connection.close()
+
+    progress(100, 100)
+    log(
+        "环境约束结果库已生成：%s（窗口 %s，已排程 %s，占用 %s，用时 %.1f s）"
+        % (
+            args.out_db,
+            f"{summary['total']:,}",
+            f"{summary['scheduled']:,}",
+            f"{summary['occupancy']:,}",
+            time.perf_counter() - started,
+        )
+    )
+    emit(
+        type="done",
+        db_path=os.path.abspath(args.out_db),
+        total=summary["total"],
+        scheduled=summary["scheduled"],
+        max_score=summary["max_score"],
+    )
+    return 0
+
+
 def open_db(path: str) -> sqlite3.Connection:
     directory = os.path.dirname(os.path.abspath(path))
     if directory:
@@ -370,9 +473,10 @@ def rebuild_occupancy(connection: sqlite3.Connection) -> int:
 def ingest(connection: sqlite3.Connection, windows_csv: str, schedule_csv: str, stations: list[dict], args) -> dict:
     """把两份真实产物写进 SQLite，并回填已排程标记与占用聚合。"""
     total_rows = max(0, count_lines(windows_csv) - 1)
-    plan: dict[tuple[str, str], list[float]] = {}
-    # 新格式：带 window_start_utc 时，按「窗口起点」精确匹配，并采用裁剪后的观测区间
-    trimmed: dict[tuple[str, str, float], tuple[float, float]] = {}
+    plan: dict[tuple[str, str], list[tuple[float, float]]] = {}
+    # 新格式：带 window_start_utc 时，按「原始窗口起点」分组；
+    # 一个原始窗口可能被环境包切成多个子区间，因此这里存列表，后续按观测区间包含关系匹配。
+    trimmed: dict[tuple[str, str, float], list[tuple[float, float]]] = {}
     with open(schedule_csv, encoding="utf-8-sig", newline="") as handle:
         for row in csv.DictReader(handle):
             key = (str(row.get("sat_id", "")).strip(), str(row.get("station", "")).strip())
@@ -380,20 +484,25 @@ def ingest(connection: sqlite3.Connection, windows_csv: str, schedule_csv: str, 
                 start = parse_utc(row.get("start_utc", ""))
             except Exception:
                 continue
+            try:
+                end = parse_utc(row.get("end_utc", ""))
+            except Exception:
+                try:
+                    end = start + float(row.get("dwell_s") or 0)
+                except Exception:
+                    end = start
             window_start_text = str(row.get("window_start_utc", "") or "").strip()
             if window_start_text:
                 try:
                     window_start = parse_utc(window_start_text)
                 except Exception:
                     window_start = start
-                try:
-                    end = parse_utc(row.get("end_utc", ""))
-                except Exception:
-                    end = start
-                trimmed[(key[0], key[1], round(window_start, 3))] = (start, max(start, end))
-            plan.setdefault(key, []).append(start)
-    for starts in plan.values():
-        starts.sort()
+                trimmed.setdefault((key[0], key[1], round(window_start, 3)), []).append(
+                    (start, max(start, end))
+                )
+            plan.setdefault(key, []).append((start, max(start, end)))
+    for spans in plan.values():
+        spans.sort()
 
     station_names = {item["id"]: item["name"] for item in stations}
     if stations:
@@ -421,6 +530,9 @@ def ingest(connection: sqlite3.Connection, windows_csv: str, schedule_csv: str, 
             try:
                 start_epoch = parse_utc(row.get("start_time", ""))
                 end_epoch = parse_utc(row.get("end_time", ""))
+                # 环境包的 windows_env_min1.csv 是子区间，schedule_env.csv 的
+                # window_start_utc 已还原成 orig_start_time；匹配必须用原始窗口起点。
+                window_start_epoch = parse_utc(row.get("orig_start_time") or row.get("start_time", ""))
             except Exception:
                 continue
             duration = int(round(end_epoch - start_epoch))
@@ -435,7 +547,11 @@ def ingest(connection: sqlite3.Connection, windows_csv: str, schedule_csv: str, 
             scheduled = 0
             obs_start = start_epoch
             obs_end = end_epoch
-            matched = trimmed.get((sat_id, station_id, round(start_epoch, 3)))
+            matched = None
+            for candidate in trimmed.get((sat_id, station_id, round(window_start_epoch, 3)), []):
+                if candidate[0] >= start_epoch - 1.0 and candidate[1] <= end_epoch + 1.0:
+                    matched = candidate
+                    break
             if matched is not None:
                 # 新格式：planner 已经给出裁剪后的观测区间（必须落在本窗口内）
                 scheduled = 1
@@ -445,12 +561,14 @@ def ingest(connection: sqlite3.Connection, windows_csv: str, schedule_csv: str, 
                 if obs_end <= obs_start:
                     obs_start, obs_end = start_epoch, end_epoch
             else:
-                starts = plan.get((sat_id, station_id))
-                if starts:
-                    position = bisect.bisect_left(starts, start_epoch)
-                    if position < len(starts) and starts[position] < end_epoch:
+                spans = plan.get((sat_id, station_id))
+                if spans:
+                    position = bisect.bisect_left(spans, (start_epoch, -1e18))
+                    if position < len(spans) and spans[position][0] < end_epoch:
                         scheduled = 1
                         scheduled_windows += 1
+                        obs_start = spans[position][0]
+                        obs_end = min(end_epoch, spans[position][1])
             if scheduled:
                 # 单次观测只保留前 max_obs_seconds 秒（赛题 240 s 封顶；避免一个 GEO 窗口把站占死）
                 if args.max_obs_seconds > 0:
@@ -521,10 +639,15 @@ def main() -> int:
     parser.add_argument("--jobs", type=int, default=0, help="窗口搜索并行进程数（0=自动）")
     parser.add_argument("--no-illum", action="store_true", help="关闭光照约束（更快，但不符合官方口径）")
     parser.add_argument(
+        "--earth-dynamics",
+        action="store_true",
+        help="启用地球动力学模型开关（EOP/固体潮/阻力/光压/三体；需模型包支持）",
+    )
+    parser.add_argument(
         "--edge-margin",
         type=float,
-        default=10.0,
-        help="窗口两端向内收缩的秒数（安全余量，默认 10；贴近几何边界排程一旦窗口算窄就会判硬错误）",
+        default=0.0,
+        help="窗口两端额外收缩秒数；默认 0=按固定约束输出真实窗口",
     )
     parser.add_argument(
         "--max-per-station",
@@ -554,8 +677,9 @@ def main() -> int:
         "--algorithm",
         default="balanced",
         choices=sorted(PLANNER_SCRIPTS),
-        help="排程策略：coverage=覆盖率优先 / priority=优先级优先 / balanced=均衡（默认）",
+        help="排程策略：coverage=覆盖率优先 / priority=优先级优先 / balanced=均衡（默认） / aggressive=激进",
     )
+
     parser.add_argument("--batch_size", type=int, default=5000)
     parser.add_argument("--report_every", type=int, default=8000)
     args = parser.parse_args()
@@ -633,10 +757,18 @@ def main() -> int:
         log("算法目录：%s" % root)
         log("本次运行脚本副本：%s" % scripts_root)
         log("数据文件：%s" % data_dir)
-        log("观测时域：%s → %s UTC，网格 %.0f s%s" % (args.start, args.end, args.step, "" if args.no_illum else "，含光照约束"))
+        log("观测时域：%s → %s UTC，网格 %.0f s%s%s" % (
+            args.start, args.end, args.step,
+            "" if args.no_illum else "，含光照约束",
+            "，含地球动力学约束" if args.earth_dynamics else "",
+        ))
         log("窗口两端内缩：%.0f s（观测区间始终落在窗口内部，留出边界容差）" % args.edge_margin)
         log("排程策略：%s（%s）" % (args.algorithm, planner_name))
         log("地面站：%d 个；目标：%s" % (len(stations), "全部" if args.max_sats <= 0 else "前 %d 颗" % args.max_sats))
+
+        # 环境约束包是固定场景的完整方案：直接消费包内窗口/排程，不再跑普通搜索/排程。
+        if args.earth_dynamics:
+            return run_env_package(args, stations, planner_name, work_dir0, started)
 
         # ---------- 阶段 1：可见窗口 ----------
         search_cmd = [
@@ -700,6 +832,7 @@ def main() -> int:
             raise RuntimeError("窗口搜索失败，退出码 %d" % search_code)
         if not os.path.exists(windows_csv) or count_lines(windows_csv) <= 1:
             raise RuntimeError("窗口搜索没有产出任何窗口，请检查轨道/站址/时域")
+
         window_rows = count_lines(windows_csv) - 1
         log("阶段 1 完成：%s 条可见窗口" % f"{window_rows:,}")
         progress(high, 100)
@@ -761,6 +894,7 @@ def main() -> int:
             "end": args.end,
             "step": str(args.step),
             "illum": "0" if args.no_illum else "1",
+            "earth_dynamics": "1" if args.earth_dynamics else "0",
             "generated_at": dt.datetime.now(tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "engine_seconds": "%.1f" % (time.perf_counter() - started),
             "mode": "real",

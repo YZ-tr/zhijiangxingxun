@@ -1,6 +1,6 @@
 [package]
 name = "satellite-observer"
-version = "0.1.0-beta.19"
+version = "0.1.0-beta.24"
 description = "卫星观测窗口规划工具"
 authors = ["Kaiyun United"]
 edition = "2021"

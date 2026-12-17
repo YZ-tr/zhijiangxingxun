@@ -1,7 +1,7 @@
 import { BellOff, Trash2, X } from "lucide-react";
 import { useStore } from "../store/useStore";
 import type { LogEntry } from "../types";
-import { fmtClock, fmtNumber } from "../lib/format";
+import { fmtClock, fmtLocalDateTime, fmtNumber } from "../lib/format";
 
 const LEVEL_TEXT: Record<LogEntry["level"], string> = { info: "INFO", warn: "WARN", error: "ERR" };
 const LEVEL_CLASS: Record<LogEntry["level"], string> = {
@@ -30,6 +30,7 @@ export function LogPanel() {
       <div className="flex h-[30px] flex-none items-center gap-3 border-b border-line px-3">
         <span className="text-[12px] font-semibold tracking-[0.03em]">运行日志</span>
         <span className="num text-[11px] text-faint">{fmtNumber(logs.length)} 条</span>
+        <span className="text-[10px] text-faint" title="行首时间是 UTC，和任务时域同一口径；鼠标悬停看本地时间">时间 UTC</span>
         <span className="h-[12px] w-px bg-line-strong" />
         <span className="text-[11px] text-warn">数据告警 {fmtNumber(alerts.length)} 条</span>
         <span className="flex-1" />
@@ -56,7 +57,9 @@ export function LogPanel() {
           ) : (
             logs.map((entry) => (
               <div key={entry.id} className="flex items-start gap-2 border-b border-line/60 px-3 py-[5px] text-[11px] leading-[1.5]">
-                <span className="num flex-none text-faint">{fmtClock(entry.atMs)}</span>
+                <span className="num flex-none text-faint" title={fmtLocalDateTime(entry.atMs)}>
+                  {fmtClock(entry.atMs)}
+                </span>
                 <span className={"num w-[30px] flex-none text-[10px] " + LEVEL_CLASS[entry.level]}>{LEVEL_TEXT[entry.level]}</span>
                 <span className="num w-[54px] flex-none truncate text-faint">{entry.source}</span>
                 <span className={"min-w-0 flex-1 " + (entry.level === "error" ? "text-danger" : entry.level === "warn" ? "text-warn" : "text-ink-2")}>
@@ -94,7 +97,9 @@ export function LogPanel() {
                   <span className={"min-w-0 flex-1 " + (alert.level === "error" ? "text-danger" : alert.level === "warn" ? "text-warn" : "text-ink-2")}>
                     {alert.message}
                   </span>
-                  <span className="num flex-none text-[10px] text-faint">{fmtClock(alert.atMs)}</span>
+                  <span className="num flex-none text-[10px] text-faint" title={fmtLocalDateTime(alert.atMs)}>
+              {fmtClock(alert.atMs)}
+            </span>
                   <button type="button" className="icon-btn h-[18px] w-[18px]" aria-label="忽略该告警" onClick={() => dismissAlert(alert.id)}>
                     <X size={10} />
                   </button>

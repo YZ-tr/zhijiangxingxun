@@ -1,4 +1,4 @@
-import { Crosshair, Layers, Target } from "lucide-react";
+import { Cloud, Crosshair, Layers, Maximize2, Target } from "lucide-react";
 import { useStore } from "../store/useStore";
 import { CesiumViewer } from "./CesiumViewer";
 
@@ -31,7 +31,7 @@ export function ScenePane({ className }: { className?: string }) {
         <span className="tag-badge" data-tone={environment.tauri ? "ok" : "warn"}>
           CesiumJS 离线
         </span>
-        <span className="num text-[11px] text-faint">WGS-84 · {frameLabel} · 离线贴图</span>
+        <span className="num text-[11px] text-faint">WGS-84 · {frameLabel} · 离线贴图 · 云层：ERA5站点</span>
         <span className="flex-1" />
         <span className="num text-[11px] text-faint">
           {stations.length} 个地面站 · {orbitLoaded ? "1 条轨道（按需）" : "0 条轨道已加载"}
@@ -82,6 +82,36 @@ export function ScenePane({ className }: { className?: string }) {
             <Target size={12} />
             星下点
           </button>
+          <button
+            type="button"
+            title="环境包 ERA5 站点云量：按当前小时显示 10 站云量圆斑；无数据时退回占位贴图"
+            className={
+              "inline-flex h-[26px] items-center gap-1.5 rounded-tool border px-2 text-[11px] transition-colors " +
+              (layers.clouds
+                ? "border-primary bg-primary-dim text-primary-hi"
+                : "border-line-strong bg-[#0e151b] text-muted hover:border-muted hover:text-ink")
+            }
+            aria-pressed={layers.clouds}
+            onClick={() => setLayers({ clouds: !layers.clouds })}
+          >
+            <Cloud size={12} />
+            云层
+          </button>
+          {layers.clouds ? (
+            <label className="flex h-[26px] items-center gap-1 rounded-tool border border-line-strong bg-[#0e151b] px-1.5" title="云层透明度">
+              <input
+                type="range"
+                min={0.1}
+                max={0.9}
+                step={0.05}
+                value={layers.cloudOpacity}
+                onChange={(event) => setLayers({ cloudOpacity: Number(event.target.value) })}
+                className="h-[3px] w-[58px] accent-[var(--color-primary)]"
+                aria-label="云层透明度"
+              />
+              <span className="num text-[10px] text-faint">{Math.round(layers.cloudOpacity * 100)}%</span>
+            </label>
+          ) : null}
 
           <span className="mx-1 h-[16px] w-px bg-line-strong" />
 
@@ -107,11 +137,20 @@ export function ScenePane({ className }: { className?: string }) {
               </button>
             ))}
           </div>
+          <button
+            type="button"
+            title="全适应：地球、卫星、地面站一起回到视野（快捷键 F / Home，或双击空白）"
+            className="inline-flex h-[26px] items-center gap-1.5 rounded-tool border border-line-strong bg-[#0e151b] px-2 text-[11px] text-muted transition-colors hover:border-muted hover:text-ink"
+            onClick={() => window.dispatchEvent(new CustomEvent("scene-fit-all"))}
+          >
+            <Maximize2 size={12} />
+            全适应
+          </button>
         </div>
 
         <div className="absolute right-6 top-3 flex items-center gap-2">
           <span className="num rounded-tool border border-line bg-[#0b1218]/85 px-1.5 py-[3px] text-[11px] text-faint">
-            相机 自由视角 · 离线底图
+            相机 自由视角 · F/Home/双击空白 全适应
           </span>
         </div>
 

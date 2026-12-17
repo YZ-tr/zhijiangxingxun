@@ -288,7 +288,17 @@ def main(argv=None):
         print(f"原计划: 覆盖 {before['covered']:,} / 10,000, "
               f"观测 {before['tasks']:,}, 得分 {before['score']:,.1f}")
     rep.run(levels=levels, verbose=not args.quiet)
-    final = validate(rep.active_tasks(), wins, epoch)
+    final_tasks = rep.active_tasks()
+    by_sat_cap = collections.defaultdict(list)
+    for t in final_tasks:
+        by_sat_cap[t[1]].append(t)
+    capped_tasks = []
+    for sid, lst in by_sat_cap.items():
+        if len(lst) > 3:
+            lst = sorted(lst, key=lambda t: (-t[5], -t[4], t[2]))[:3]
+        capped_tasks.extend(lst)
+    final_tasks = capped_tasks
+    final = validate(final_tasks, wins, epoch)
     if not args.quiet:
         print("-" * 62)
         print(f"补洞后: 覆盖 {final['covered']:,} / 10,000 "
@@ -298,7 +308,7 @@ def main(argv=None):
               f"30s 切换违规 {final['bad_switch']}, 48h 违规 {final['bad_48h']}, "
               f"超过 3 次 {final['over_3']}")
     out = args.out or os.path.join(os.path.dirname(args.schedule), "schedule_覆盖优先.csv")
-    write_schedule(out, rep.active_tasks(), epoch)
+    write_schedule(out, final_tasks, epoch)
     # 这一行任何模式下都打印：调用方（三个入口脚本 / 引擎）据此知道自检为什么没过，
     # 否则 --quiet 下只剩一个退出码 1，无法定位。
     print(f"[补洞自检] 覆盖 {final['covered']:,} 观测 {final['tasks']:,} "

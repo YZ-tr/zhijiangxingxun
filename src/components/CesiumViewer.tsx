@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Cesium from "cesium";
 import "cesium/Build/Cesium/Widgets/widgets.css";
 import { fetchSatelliteTrajectory } from "../lib/backend";
+import weatherRaw from "../data/weather.json";
 import type { GroundStation, SceneFrame, SceneLayers, TrackPoint, WindowData } from "../types";
 
 type CesiumViewerProps = {
@@ -130,10 +131,18 @@ function isAboveHorizon(station: Cesium.Cartesian3, satellite: Cesium.Cartesian3
 export function CesiumViewer({ stations, selectedWindow, layers, frame, referenceTime, cursorMs }: CesiumViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const viewerRef = useRef<Cesium.Viewer | null>(null);
+  /** 云层占位：public/earth/clouds.png；替换该文件即可升级为真实云图 */
+  const cloudLayerRef = useRef<Cesium.ImageryLayer | null>(null);
+  /** 环境包 ERA5 站点天气：station_id -> 逐小时记录 */
+  const weatherRef = useRef<Map<string, { t: number; tcc: number; lcc: number; tp: number }[]>>(new Map());
+  const cloudEntitiesRef = useRef<Cesium.Entity[]>([]);
+  const [weatherReady, setWeatherReady] = useState(false);
   const satArrowRef = useRef<HTMLDivElement | null>(null);
   const satArrowSvgRef = useRef<SVGSVGElement | null>(null);
   const earthArrowRef = useRef<HTMLDivElement | null>(null);
   const earthArrowSvgRef = useRef<SVGSVGElement | null>(null);
+  /** 屏幕空间观测线：绕开 Entity/深度裁剪，保证播放时始终可见 */
+  const beamOverlayRef = useRef<HTMLDivElement | null>(null);
   const stationEntitiesRef = useRef<Cesium.Entity[]>([]);
   const trackEntitiesRef = useRef<Cesium.Entity[]>([]);
   const cacheRef = useRef<{ key: string; frame: SceneFrame; points: TrackPoint[] } | null>(null);
@@ -184,6 +193,43 @@ export function CesiumViewer({ stations, selectedWindow, layers, frame, referenc
     },
     [frame, inertialToFixed],
   );
+
+  /**
+   * 全适应（CATIA 风格）：
+   * 地球 + 当前卫星 + 地面站一起框进视野；即使相机被甩到地球背面/地下，
+   * 也能一键回到可读的全局视角。
+   */
+  const fitAll = useCallback(() => {
+    const viewer = viewerRef.current;
+    if (!viewer) return;
+    const sphere = new Cesium.BoundingSphere(
+      Cesium.Cartesian3.ZERO,
+      Cesium.Ellipsoid.WGS84.maximumRadius * 1.02,
+    );
+    const time = viewer.clock.currentTime;
+    const satellitePosition = satelliteEntityRef.current?.position?.getValue(time);
+    const focus: Cesium.BoundingSphere[] = [sphere];
+    if (satellitePosition) {
+      focus.push(new Cesium.BoundingSphere(satellitePosition, 1.0e5));
+    }
+    for (const station of stationEntitiesRef.current) {
+      const position = station.position?.getValue(time);
+      if (position) focus.push(new Cesium.BoundingSphere(position, 1.0e5));
+    }
+    const total = focus.reduce(
+      (acc, item) => Cesium.BoundingSphere.union(acc, item, new Cesium.BoundingSphere()),
+      focus[0],
+    );
+    viewer.camera.flyToBoundingSphere(total, {
+      duration: 0.75,
+      offset: new Cesium.HeadingPitchRange(
+        0,
+        Cesium.Math.toRadians(-90),
+        Math.max(total.radius * 2.55, Cesium.Ellipsoid.WGS84.maximumRadius * 2.2),
+      ),
+    });
+    viewer.scene.requestRender();
+  }, []);
 
   /* ---------------- 初始化 Viewer（一次） ---------------- */
   useEffect(() => {
@@ -244,6 +290,27 @@ export function CesiumViewer({ stations, selectedWindow, layers, frame, referenc
     viewer.scene.backgroundColor = Cesium.Color.fromCssColorString("#05080b");
     viewer.scene.globe.baseColor = Cesium.Color.fromCssColorString("#0b141b");
     viewer.scene.globe.showGroundAtmosphere = false;
+    viewer.scene.globe.depthTestAgainstTerrain = false;
+    // 云层占位：与底图同一套离线单张纹理；图层先创建但默认隐藏，
+    // 后续把 public/earth/clouds.png 换成真实云图即可，不需改 UI。
+    try {
+      const cloudLayer = new Cesium.ImageryLayer(
+        new Cesium.SingleTileImageryProvider({
+          url: "/earth/clouds.png",
+          tileWidth: 2048,
+          tileHeight: 1024,
+          rectangle: Cesium.Rectangle.MAX_VALUE,
+        }),
+      );
+      cloudLayer.alpha = 0.52;
+      cloudLayer.brightness = 1.05;
+      cloudLayer.show = false;
+      viewer.imageryLayers.add(cloudLayer);
+      cloudLayerRef.current = cloudLayer;
+    } catch (cloudError) {
+      // 云层是可选展示，不应阻塞地球与轨道
+      console.warn("云层贴图加载失败（可替换 public/earth/clouds.png）", cloudError);
+    }
     // 晨昏线：太阳方向取自场景时钟（下面有把时钟对齐到任务时刻的 effect）
     viewer.scene.globe.enableLighting = true;
     const controller = viewer.scene.screenSpaceCameraController;
@@ -342,6 +409,28 @@ export function CesiumViewer({ stations, selectedWindow, layers, frame, referenc
         satellite?.position?.getValue(viewer.clock.currentTime) ?? null;
       placeArrow(satArrowRef.current, satArrowSvgRef.current, satellitePosition ?? null);
       placeArrow(earthArrowRef.current, earthArrowSvgRef.current, Cesium.Cartesian3.ZERO);
+
+      // 屏幕空间观测线：即使 3D Entity 被地球深度裁剪/属性更新丢失，也能看见站星连线。
+      const line = beamOverlayRef.current;
+      const stationPosition = trackRef.current?.stationPosition ?? null;
+      if (line && stationPosition && satellitePosition) {
+        const a = Cesium.SceneTransforms.worldToWindowCoordinates(viewer.scene, stationPosition);
+        const b = Cesium.SceneTransforms.worldToWindowCoordinates(viewer.scene, satellitePosition);
+        if (a && b) {
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const length = Math.hypot(dx, dy);
+          line.style.display = length > 2 ? "block" : "none";
+          line.style.left = a.x + "px";
+          line.style.top = a.y + "px";
+          line.style.width = length + "px";
+          line.style.transform = "rotate(" + Math.atan2(dy, dx) + "rad)";
+        } else {
+          line.style.display = "none";
+        }
+      } else if (line) {
+        line.style.display = "none";
+      }
     };
     const removePostRender = viewer.scene.postRender.addEventListener(updateIndicators);
 
@@ -554,32 +643,42 @@ export function CesiumViewer({ stations, selectedWindow, layers, frame, referenc
       satelliteEntityRef.current = satelliteEntity;
       trackEntitiesRef.current.push(satelliteEntity);
 
+      const satelliteEntityRefCurrent = satelliteEntity;
       let stationPosition: Cesium.Cartesian3 | null = null;
       let stationEcef: Cesium.Cartesian3 | null = null;
-      const station = stations.find((item) => item.name === selectedWindow.station);
+      const station = stations.find(
+        (item) => item.name === selectedWindow.station || item.id === selectedWindow.station,
+      ) ?? stations.find((item) => {
+        const a = item.id.replace(/^site_/i, "").replace(/^STA-?/i, "").replace(/^0+/, "");
+        const b = selectedWindow.station.replace(/^site_/i, "").replace(/^STA-?/i, "").replace(/^0+/, "");
+        return a === b || item.name === "STA-" + b.padStart(2, "0");
+      });
       if (station) {
         stationPosition = toWorld(station.lon, station.lat, station.altM);
         stationEcef = Cesium.Cartesian3.fromDegrees(station.lon, station.lat, station.altM);
-        // 站星视线：卫星在地面站本地地平线以下时隐藏
-        const satelliteEcef = Cesium.Cartesian3.fromDegrees(nearest.lon, nearest.lat, nearest.alt * 1000);
-        const beamVisible = isAboveHorizon(stationEcef, satelliteEcef);
+        // 站星视线：用 CallbackProperty 跟随卫星实体，避免播放时属性更新丢失。
+        // show 始终为 true；只有游标被拖出观测窗口时才在 cursor effect 里关闭。
+        const beamPositions = new Cesium.CallbackProperty(() => {
+          const current =
+            satelliteEntityRefCurrent.position?.getValue(viewer.clock.currentTime)
+            ?? satellitePosition;
+          return [stationPosition, current];
+        }, false);
         const beamEntity = viewer.entities.add({
           name: "可见性波束",
-          show: beamVisible,
+          show: true,
           polyline: {
-            positions: [stationPosition, satellitePosition],
-            width: 1.6,
+            positions: beamPositions,
+            width: 2.8,
             // 直线的站星视线：不按测地线插值，否则 2 个点会被画成沿地表弯出去的弧
             arcType: Cesium.ArcType.NONE,
-            material: new Cesium.PolylineDashMaterialProperty({
-              color: Cesium.Color.fromCssColorString("#61aa84").withAlpha(0.95),
-              dashLength: 10,
-            }),
-            // 被地球挡住的部分用淡虚线兜底，站点转到球背面时也能看出方向
-            depthFailMaterial: new Cesium.PolylineDashMaterialProperty({
-              color: Cesium.Color.fromCssColorString("#61aa84").withAlpha(0.22),
-              dashLength: 6,
-            }),
+            material: new Cesium.ColorMaterialProperty(
+              Cesium.Color.fromCssColorString("#7de0b0").withAlpha(1.0),
+            ),
+            // 被地球挡住的部分用淡色兜底，站点转到球背面时也能看出方向
+            depthFailMaterial: new Cesium.ColorMaterialProperty(
+              Cesium.Color.fromCssColorString("#61aa84").withAlpha(0.55),
+            ),
           },
         });
         beamEntityRef.current = beamEntity;
@@ -636,6 +735,107 @@ export function CesiumViewer({ stations, selectedWindow, layers, frame, referenc
     };
   }, [selectedWindow, layers.orbit, layers.subpoint, stations, ready, frame, toWorld, toScene]);
 
+  /* ---------------- 环境包 ERA5 站点天气（构建期内置，避免 Tauri fetch 失败） ---------------- */
+  useEffect(() => {
+    const map = new Map<string, { t: number; tcc: number; lcc: number; tp: number }[]>();
+    for (const [key, rows] of Object.entries(weatherRaw as Record<string, { t: string; tcc: number; lcc: number; tp: number }[]>)) {
+      const list = rows
+        .map((row) => ({ t: Date.parse(row.t), tcc: row.tcc, lcc: row.lcc, tp: row.tp }))
+        .filter((row) => Number.isFinite(row.t))
+        .sort((a, b) => a.t - b.t);
+      if (list.length) map.set(key, list);
+    }
+    weatherRef.current = map;
+    setWeatherReady(map.size > 0);
+  }, []);
+
+  /* ---------------- 站点云量图层 ---------------- */
+  const weatherHour = useMemo(() => {
+    const timeMs = cursorMs
+      ?? (selectedWindow ? Date.parse(selectedWindow.startTime) : referenceTime ? Date.parse(referenceTime) : Date.now());
+    return Math.floor(timeMs / 3_600_000);
+  }, [cursorMs, selectedWindow, referenceTime]);
+
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer || !ready) return;
+    cloudEntitiesRef.current.forEach((entity) => viewer.entities.remove(entity));
+    cloudEntitiesRef.current = [];
+    if (!layers.clouds || !weatherReady) {
+      viewer.scene.requestRender();
+      return;
+    }
+
+    const timeMs = weatherHour * 3_600_000;
+    for (const station of stations) {
+      const key = String(station.id).replace(/^site_/i, "").replace(/^STA-?/i, "").replace(/^0+/, "") || "0";
+      const series = weatherRef.current.get(key) ?? weatherRef.current.get(String(station.id));
+      if (!series?.length) continue;
+      let nearest = series[0];
+      for (const item of series) {
+        if (Math.abs(item.t - timeMs) < Math.abs(nearest.t - timeMs)) nearest = item;
+      }
+      // 低云在低仰角更关键；这里用总云量做主视觉，降水单独提高不透明度。
+      const cover = Math.max(0, Math.min(1, nearest.tcc));
+      const alpha = Math.max(0.04, cover * layers.cloudOpacity);
+      const rainy = nearest.tp > 0 ? 0.18 : 0;
+      const radius = 110_000 + cover * 150_000;
+      const entity = viewer.entities.add({
+        name: station.name + " 云量 " + Math.round(cover * 100) + "%",
+        position: toWorld(station.lon, station.lat, 5000),
+        ellipse: {
+          semiMajorAxis: radius,
+          semiMinorAxis: radius * 0.72,
+          height: 6000,
+          material: Cesium.Color.WHITE.withAlpha(Math.min(0.72, alpha + rainy)),
+          outline: false,
+        },
+      });
+      cloudEntitiesRef.current.push(entity);
+    }
+    viewer.scene.requestRender();
+  }, [layers.clouds, layers.cloudOpacity, weatherReady, weatherHour, selectedWindow, referenceTime, stations, ready, toWorld]);
+
+  /* ---------------- 云层开关（贴图占位） ---------------- */
+  useEffect(() => {
+    const layer = cloudLayerRef.current;
+    if (!layer) return;
+    // 有 ERA5 站点云量时隐藏静态占位图，避免“真数据 + 假云图”叠在一起。
+    layer.show = layers.clouds && !weatherReady;
+    layer.alpha = layers.cloudOpacity;
+    viewerRef.current?.scene.requestRender();
+  }, [layers.clouds, layers.cloudOpacity, weatherReady, ready]);
+
+  /* ---------------- 全适应：按钮 / F / Home / 双击空白 ---------------- */
+  useEffect(() => {
+    if (!ready) return;
+    const viewer = viewerRef.current;
+    if (!viewer) return;
+
+    const onFitEvent = () => fitAll();
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
+      if (event.key === "Home" || event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        fitAll();
+      }
+    };
+    const handler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas);
+    handler.setInputAction((event: Cesium.ScreenSpaceEventHandler.PositionedEvent) => {
+      // 双击空白才全适应；双击卫星/站点保持拾取行为
+      if (!viewer.scene.pick(event.position)) fitAll();
+    }, Cesium.ScreenSpaceEventType.LEFT_DOUBLE_CLICK);
+
+    window.addEventListener("scene-fit-all", onFitEvent);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("scene-fit-all", onFitEvent);
+      window.removeEventListener("keydown", onKeyDown);
+      handler.destroy();
+    };
+  }, [ready, fitAll]);
+
   /* ---------------- 时间游标 -> 卫星/波束沿轨道移动 ---------------- */
   useEffect(() => {
     const viewer = viewerRef.current;
@@ -650,10 +850,20 @@ export function CesiumViewer({ stations, selectedWindow, layers, frame, referenc
     }
     const beam = beamEntityRef.current;
     if (beam?.polyline && track.stationPosition) {
-      beam.polyline.positions = new Cesium.ConstantProperty([track.stationPosition, position]);
-      // 站点现在始终在地固系，地平线判断直接用测地法线 + 经纬高
+      // beam.polyline.positions 是 CallbackProperty，已经直接跟随卫星实体；
+      // 这里只负责窗口内/外 show 的切换，避免播放时反复替换 Property。
+      const windowStart = selectedWindow ? Date.parse(selectedWindow.startTime) : Number.NaN;
+      const windowEnd = selectedWindow
+        ? windowStart + selectedWindow.duration * 1000
+        : Number.NaN;
+      const insideWindow =
+        Number.isFinite(windowStart) &&
+        cursorMs >= windowStart - 1000 &&
+        cursorMs <= windowEnd + 1000;
       const point = interpolateTrackPoint(track.points, cursorMs);
-      if (track.stationEcef && point) {
+      if (insideWindow) {
+        beam.show = true;
+      } else if (track.stationEcef && point) {
         const satelliteEcef = Cesium.Cartesian3.fromDegrees(point.lon, point.lat, point.alt * 1000);
         beam.show = isAboveHorizon(track.stationEcef, satelliteEcef);
       }
@@ -664,6 +874,19 @@ export function CesiumViewer({ stations, selectedWindow, layers, frame, referenc
   return (
     <div className="relative h-full w-full">
       <div ref={containerRef} className="absolute inset-0" />
+      {/* 屏幕空间观测线：HTML 图层，位于 Cesium canvas 与标签之上 */}
+      <div
+        ref={beamOverlayRef}
+        className="pointer-events-none absolute z-30"
+        style={{
+          display: "none",
+          height: 2,
+          background: "#7de0b0",
+          boxShadow: "0 0 5px rgba(125,224,176,0.9)",
+          transformOrigin: "0 50%",
+          opacity: 0.95,
+        }}
+      />
 
       <div
         ref={satArrowRef}

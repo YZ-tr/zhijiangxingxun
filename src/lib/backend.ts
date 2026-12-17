@@ -6,6 +6,7 @@ import type {
   PriorityLevel,
   SatelliteTrack,
   EnvironmentInfo,
+  EarthModelStatus,
   OccupancyCell,
   RealCalcOptions,
   StationRow,
@@ -208,6 +209,18 @@ export async function probeEnvironment(): Promise<EnvironmentInfo> {
     return { ...environment, tauri: true };
   } catch {
     return base;
+  }
+}
+
+/** 探测地球动力学模型包（EOP/EGM2008/NRLMSISE/DE440/DEM） */
+export async function probeEarthModel(path: string | null): Promise<EarthModelStatus> {
+  if (!isTauriRuntime) {
+    return { available: false, detail: "浏览器预览不支持本地模型包探测", path };
+  }
+  try {
+    return await invoke<EarthModelStatus>("probe_earth_model", { path });
+  } catch (error) {
+    return { available: false, detail: String(error), path };
   }
 }
 

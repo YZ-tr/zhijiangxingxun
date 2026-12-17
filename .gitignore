@@ -1,4 +1,4 @@
-# 依赖与构建产物
+﻿# 依赖与构建产物
 node_modules
 dist
 dist-ssr
@@ -20,6 +20,8 @@ sidecar/*.zip
 # 算法生成的中间数据（体积大，按算法重新计算即可，不入库）
 # 生成方式见 sidecar/README.md：search_all_stars.py --out windows_xxx.csv
 sidecar/**/windows_*.csv
+# 例外：内置环境约束包的固定窗口表是运行必需数据
+!sidecar/earth_dynamics/env/windows_env_min1.csv
 
 # 运行时产物 / 误建的目录
 *.db

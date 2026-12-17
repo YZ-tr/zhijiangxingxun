@@ -1,0 +1,9 @@
+﻿{
+    "schedule":  "env/schedule_env.csv",
+    "source":  "观测排程环境改造 交付包",
+    "windows":  "env/windows_env_min1.csv",
+    "plan":  "env/方案_env.json",
+    "scenario_end":  "2026-08-06T23:59:59Z",
+    "scenario_start":  "2026-07-31T00:00:00Z",
+    "mode":  "env_precomputed"
+}

@@ -6,6 +6,7 @@ import type {
   CalcState,
   DataSourceState,
   DbInfo,
+  EarthModelStatus,
   EnvironmentInfo,
   GroundStation,
   LogEntry,
@@ -23,7 +24,7 @@ import type {
   WindowFilters,
 } from "../types";
 import { taskPresets, weightProfiles } from "../data/mock";
-import { clampTaskWindow } from "../lib/format";
+import { clampTaskWindow, fmtDateTime } from "../lib/format";
 
 export type DrawerKey = "constraints" | "detail" | "logs" | "alerts";
 
@@ -89,7 +90,7 @@ function makeTask(name: string): TaskConfig {
     filePaths: emptyTaskFiles(),
     startUtc: "2026-07-31T00:00:00.000Z",
     horizonHours: 168,
-    calcOptions: { stepSeconds: 10, maxSats: 0, illum: true, algorithm: "balanced" },
+    calcOptions: { stepSeconds: 10, maxSats: 0, illum: true, earthDynamics: false, algorithm: "balanced" },
     dbPath: null,
     totalWindows: 0,
     scheduledWindows: 0,
@@ -154,6 +155,8 @@ export interface PlannerStore {
   sceneFrame: SceneFrame;
   drawers: Record<DrawerKey, boolean>;
   environment: EnvironmentInfo;
+  /** 地球动力学模型包状态（UI 开关的准入条件） */
+  earthModel: EarthModelStatus & { checking: boolean };
 
   /* 任务生命周期 */
   createNewTask: (name?: string) => void;
@@ -218,6 +221,7 @@ export interface PlannerStore {
 
   /* 环境 / 场景 */
   setEnvironment: (env: EnvironmentInfo) => void;
+  setEarthModel: (patch: Partial<EarthModelStatus & { checking: boolean }>) => void;
   setLayers: (patch: Partial<SceneLayers>) => void;
   setSceneFrame: (frame: SceneFrame) => void;
 }
@@ -255,10 +259,11 @@ export const useStore = create<PlannerStore>()((set) => ({
   logs: [],
   calc: idleCalc(),
   calcStartedAt: 0,
-  layers: { orbit: true, subpoint: false },
+  layers: { orbit: true, subpoint: false, clouds: false, cloudOpacity: 0.52 },
   sceneFrame: "ecef",
   drawers: closedDrawers(),
   environment: { pythonPath: null, sidecarPath: null, platform: "unknown", tauri: false },
+  earthModel: { available: false, detail: "尚未检测模型包", path: null, checking: false },
 
   /* ---------------- 任务生命周期 ---------------- */
 
@@ -328,7 +333,7 @@ export const useStore = create<PlannerStore>()((set) => ({
       alerts: [],
       dbInfo: null,
       dbMissing: task.lastRunAt === null,
-      logs: bootLog("已加载任务「" + task.name + "」，创建于 " + new Date(task.createdAt).toLocaleString()),
+      logs: bootLog("已加载任务「" + task.name + "」，创建于 " + fmtDateTime(Date.parse(task.createdAt))),
       calc: idleCalc(),
       calcStartedAt: 0,
       drawers: closedDrawers(),
@@ -682,6 +687,7 @@ export const useStore = create<PlannerStore>()((set) => ({
     })),
 
   setEnvironment: (environment) => set({ environment }),
+  setEarthModel: (patch) => set((state) => ({ earthModel: { ...state.earthModel, ...patch } })),
   setLayers: (patch) => set((state) => ({ layers: { ...state.layers, ...patch } })),
   setSceneFrame: (frame) => set({ sceneFrame: frame }),
 }));

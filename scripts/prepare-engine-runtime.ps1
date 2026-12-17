@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  生成 Tauri 侧车运行时 sidecar/python（便携 CPython + numpy/skyfield/sgp4/jplephem）。
+  生成 Tauri 侧车运行时 sidecar/python（便携 CPython + numpy/skyfield/sgp4/jplephem/openpyxl）。
 
 .DESCRIPTION
   安装包里不再依赖用户机器上的 Python。本脚本产出一个自包含的运行时目录，
@@ -8,7 +8,7 @@
 
   产物：<repo>/sidecar/python/
     python.exe / python314.dll / python314.zip / *_pyd ...
-    Lib/site-packages/{numpy, numpy.libs, skyfield, sgp4, jplephem, certifi}
+    Lib/site-packages/{numpy, numpy.libs, skyfield, sgp4, jplephem, certifi, openpyxl, et_xmlfile}
 
   该目录已被 .gitignore 排除，不需要提交；构建安装包前跑一次即可。
 
@@ -91,7 +91,7 @@ Expand-Archive -LiteralPath $zip -DestinationPath $dest -Force
 
 $libDest = Join-Path $dest "Lib\site-packages"
 New-Item -ItemType Directory -Path $libDest -Force | Out-Null
-foreach ($pkg in @("numpy", "numpy.libs", "skyfield", "sgp4", "jplephem", "certifi")) {
+foreach ($pkg in @("numpy", "numpy.libs", "skyfield", "sgp4", "jplephem", "certifi", "openpyxl", "et_xmlfile")) {
   $src = Join-Path $sitePackages $pkg
   if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination $libDest -Recurse -Force }
 }
@@ -110,7 +110,7 @@ if (-not (Test-Path -LiteralPath $pth)) {
 
 # ---------- 4. 自检 ----------
 $exe = Join-Path $dest "python.exe"
-& $exe -c "import sys, sqlite3, numpy, skyfield, sgp4, jplephem; print('runtime ok', sys.version.split()[0], 'numpy', numpy.__version__, 'skyfield', skyfield.__version__)"
+& $exe -c "import sys, sqlite3, numpy, skyfield, sgp4, jplephem, openpyxl; print('runtime ok', sys.version.split()[0], 'numpy', numpy.__version__, 'skyfield', skyfield.__version__)"
 if ($LASTEXITCODE -ne 0) { throw "运行时自检失败" }
 
 $stat = Get-ChildItem -LiteralPath $dest -Recurse -File -Force | Measure-Object Length -Sum

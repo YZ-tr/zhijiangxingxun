@@ -321,6 +321,8 @@ def main():
                 t = max(a, gs)
                 if t + D > min(b, ge):
                     continue
+                if len(last.get(sid, ())) >= 3:
+                    continue
                 if not cd_ok(sid, t):
                     continue
                 if best is None or pt > best[2]:

@@ -1,5 +1,6 @@
-import { useMemo } from "react";
-import { Clock, X } from "lucide-react";
+import { useMemo, useState } from "react";
+import { Clock, Globe2, RefreshCw, X } from "lucide-react";
+import { probeEarthModel } from "../lib/backend";
 import { useStore } from "../store/useStore";
 import { effectiveEndMs, fmtDateTime, horizonLabel } from "../lib/format";
 import type { AdvancedConstraints } from "../types";
@@ -48,8 +49,11 @@ export function ConstraintDrawer() {
   const setCalcOptions = useStore((state) => state.setCalcOptions);
   const task = useStore((state) => state.currentTask);
   const setTaskWindow = useStore((state) => state.setTaskWindow);
+  const earthModel = useStore((state) => state.earthModel);
+  const setEarthModel = useStore((state) => state.setEarthModel);
+  const [modelPath, setModelPath] = useState(earthModel.path ?? "");
 
-  const calcOptions = task?.calcOptions ?? { stepSeconds: 10, maxSats: 0, illum: true, algorithm: "balanced" as const };
+  const calcOptions = task?.calcOptions ?? { stepSeconds: 10, maxSats: 0, illum: true, earthDynamics: false, algorithm: "balanced" as const };
   const startDate = task ? task.startUtc.slice(0, 10) : "";
   const endMs = useMemo(
     () => (task ? effectiveEndMs(task.startUtc, task.horizonHours) : 0),
@@ -171,16 +175,78 @@ export function ConstraintDrawer() {
             启用光照约束（测站黑夜 + 目标受照）
           </label>
 
+          <div className="mt-3 rounded-tool border border-line bg-[#0a0f14] px-2.5 py-2.5">
+            <div className="flex items-start gap-2">
+              <span className="mt-[1px] flex h-[22px] w-[22px] flex-none items-center justify-center rounded-tool border border-line bg-panel-2 text-primary">
+                <Globe2 size={12} />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-semibold tracking-[0.04em] text-ink">地球环境约束</span>
+                  <span className="tag-badge" data-tone={earthModel.available ? "ok" : "warn"}>
+                    {earthModel.available ? "环境包就绪" : "未就绪"}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11px] leading-relaxed text-faint">
+                  内置“观测排程环境改造”包：EOP/固体潮、轨道余量/峰切、ERA5 天气、月球杂光。固定覆盖 7/31–8/6。
+                </p>
+              </div>
+              <label className="checkbox mt-[2px] flex-none" title={earthModel.available ? "启用环境约束" : "请先检测环境包"}>
+                <input
+                  type="checkbox"
+                  checked={(calcOptions.earthDynamics ?? false) && earthModel.available}
+                  disabled={!earthModel.available}
+                  onChange={(event) => setCalcOptions({ earthDynamics: event.target.checked })}
+                />
+                <span className="sr-only">启用地球环境约束</span>
+              </label>
+            </div>
+            <div className="mt-2 flex flex-wrap gap-1">
+              {["EOP / UT1", "固体潮", "轨道余量", "ERA5 天气", "月球杂光"].map((item) => (
+                <span key={item} className="tag-badge">{item}</span>
+              ))}
+            </div>
+            <div className="mt-2 flex items-center gap-1.5">
+              <input
+                className="tool-input h-[24px] min-w-0 flex-1 text-[10px]"
+                value={modelPath}
+                placeholder="留空=内置环境包；也可填外部包目录"
+                onChange={(event) => setModelPath(event.target.value)}
+                aria-label="环境约束包目录"
+              />
+              <button
+                type="button"
+                className="btn h-[24px] flex-none px-2 text-[10px]"
+                disabled={earthModel.checking}
+                onClick={() => {
+                  setEarthModel({ checking: true });
+                  void probeEarthModel(modelPath.trim() || null).then((status) => {
+                    setEarthModel({ ...status, checking: false });
+                    if (!status.available) setCalcOptions({ earthDynamics: false });
+                  });
+                }}
+              >
+                <RefreshCw size={10} className={earthModel.checking ? "animate-spin" : ""} />
+                检测
+              </button>
+            </div>
+            <p className="mt-1.5 text-[10px] leading-relaxed text-faint">{earthModel.detail}</p>
+            <p className="mt-1 text-[10px] leading-relaxed text-warn">
+              启用后会按天气/月光/峰切删窗，base 可能下降；这是环境约束的预期结果，不是算法退化。
+            </p>
+          </div>
+
           <div className="mt-3 border-t border-line pt-3">
             <div className="mb-1.5 flex items-center gap-1.5">
               <span className="text-[11px] tracking-[0.06em] text-faint">排程策略</span>
               <span className="num ml-auto text-[10px] text-faint">对应算法脚本</span>
             </div>
-            <div className="flex overflow-hidden rounded-tool border border-line-strong" role="group" aria-label="排程策略">
+            <div className="grid grid-cols-2 overflow-hidden rounded-tool border border-line-strong" role="group" aria-label="排程策略">
               {([
                 { id: "coverage", label: "覆盖率优先", file: "覆盖优先.py" },
                 { id: "priority", label: "优先级优先", file: "优先级优先.py" },
                 { id: "balanced", label: "均衡", file: "均衡.py" },
+                { id: "aggressive", label: "激进", file: "激进.py" },
               ] as const).map((option) => (
                 <button
                   key={option.id}
@@ -189,7 +255,7 @@ export function ConstraintDrawer() {
                   aria-pressed={calcOptions.algorithm === option.id}
                   onClick={() => setCalcOptions({ algorithm: option.id })}
                   className={
-                    "h-[26px] flex-1 text-[11px] transition-colors " +
+                    "h-[26px] w-full text-[11px] transition-colors " +
                     (calcOptions.algorithm === option.id
                       ? "bg-primary-dim text-primary-hi"
                       : "bg-[#0e151b] text-muted hover:text-ink")
@@ -200,7 +266,8 @@ export function ConstraintDrawer() {
               ))}
             </div>
             <p className="mt-1 text-[11px] leading-relaxed text-faint">
-              三种策略共用同一次窗口搜索：覆盖率优先先保覆盖，优先级优先放弃低优换高分复测，均衡折中并留约 5% 站时余量。
+              四种策略共用同一次窗口搜索：覆盖率优先保覆盖，优先级优先放弃低优换复测，均衡折中并留约 5% 站时余量，
+              激进只排高/中优、按分值把站时集中给高分目标（覆盖约 67%，账面得分最高）。
             </p>
           </div>
           <p className="mt-1 text-[11px] leading-relaxed text-faint">

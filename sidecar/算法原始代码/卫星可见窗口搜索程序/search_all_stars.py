@@ -54,9 +54,9 @@ DEFAULT_START = "2026-08-01 00:00:00"
 DEFAULT_END = "2026-08-07 00:00:00"
 
 NIGHT_SUN_ALT = -6.0                  # 官方口径：太阳高度角低于 -6° 方可观测
-ZENITH_GUARD = 83.0                   # 采样高度角超过此值即丢弃该窗口（过顶漏判保护）
-EDGE_MARGIN = 5.0                     # 窗口两端向内收缩的秒数（安全余量）
-SHADOW_INSET = 5.0                    # 地影边界单独再内缩的秒数（插值误差补偿）
+ZENITH_GUARD = 85.0                    # 与固定约束最高仰角一致（旧 83 会误删 83–85° 合法窗口）
+EDGE_MARGIN = 0.0                      # 窗口计算不额外内缩；安全余量由排程层单独处理
+SHADOW_INSET = 0.0                     # 地影边界不额外内缩；地影判据本身已按物理模型
 ALPHA5 = "ABCDEFGHJKLMNPQRSTUVWXYZ"   # Alpha-5 编码表，跳过 I 和 O
 
 
@@ -712,6 +712,8 @@ def main():
                     help="轨道数据来源：auto=优先 轨道.txt，tle=强制文本，xlsx=强制 Excel")
     ap.add_argument("--illum", action="store_true",
                     help="额外要求目标受照且测站黑夜（加分项用的增强窗口）")
+    ap.add_argument("--sunlit-only", action="store_true",
+                    help="只要求目标受照，不要求站址黑夜（数据反推的官方 pass 更接近此模式）")
     ap.add_argument("--edge-margin", type=float, default=EDGE_MARGIN,
                     help="窗口两端向内收缩的秒数（补偿边界计算误差），默认 5，设 0 表示不留余量")
     ap.add_argument("--fast", action="store_true",
@@ -859,21 +861,21 @@ def main():
     dark = {}
     sun_vec = None
     eph = None
-    if args.illum:
+    if args.illum or args.sunlit_only:
         bsp = find_bsp(data_dir)
         if bsp is None:
-            sys.exit("--illum 需要 de421.bsp，请放到数据目录或脚本目录下")
+            sys.exit("--illum/--sunlit-only 需要 de421.bsp，请放到数据目录或脚本目录下")
         print(f"星历文件 : {bsp}")
         eph = load(bsp)
         earth, sun = eph["earth"], eph["sun"]
-        print("  预计算各测站黑夜时段 ...", flush=True)
-        for sid, st in site.items():
-            alt_sun, _az, _d = (earth + st).at(t).observe(sun).apparent().altaz()
-            # 太阳高度角是连续量：把 -6° 的穿越点插值出来，而不是取布尔掩码
-            dark[sid] = intervals_where(-np.asarray(alt_sun.degrees), unix, -NIGHT_SUN_ALT)
-        print(f"  黑夜占比 : " + "  ".join(
-            f"站{sid}={sum(e-s for s, e in dark[sid])/sec[-1]*100:.0f}%"
-            for sid in sorted(dark)))
+        if args.illum:
+            print("  预计算各测站黑夜时段 ...", flush=True)
+            for sid, st in site.items():
+                alt_sun, _az, _d = (earth + st).at(t).observe(sun).apparent().altaz()
+                dark[sid] = intervals_where(-np.asarray(alt_sun.degrees), unix, -NIGHT_SUN_ALT)
+            print(f"  黑夜占比 : " + "  ".join(
+                f"站{sid}={sum(e-s for s, e in dark[sid])/sec[-1]*100:.0f}%"
+                for sid in sorted(dark)))
         sun_vec = np.asarray((sun - earth).at(t).position.km, dtype=np.float64).T
         print("  太阳位置已就绪（GCRS）")
 
@@ -917,9 +919,10 @@ def main():
                 if not wins:
                     continue
                 if lit_iv is not None:
-                    wins = intersect(wins, dark[sid], args.min_dur)
-                    if not wins:
-                        continue
+                    if not args.sunlit_only:
+                        wins = intersect(wins, dark[sid], args.min_dur)
+                        if not wins:
+                            continue
                     wins = intersect(wins, lit_iv, args.min_dur)
                     if not wins:
                         continue

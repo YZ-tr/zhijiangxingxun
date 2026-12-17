@@ -73,9 +73,20 @@ export function fmtHour(ms: number): string {
   return pad(date.getUTCMonth() + 1) + "-" + pad(date.getUTCDate()) + " " + pad(date.getUTCHours()) + ":00";
 }
 
+/** 日志时间戳：全应用按 UTC 显示（与任务时域/表格一致），抬头标了 "UTC" */
 export function fmtClock(ms: number): string {
   const date = new Date(ms);
   return pad(date.getUTCHours()) + ":" + pad(date.getUTCMinutes()) + ":" + pad(date.getUTCSeconds());
+}
+
+/** 同一时刻的本地时间，用来做悬停提示，避免"日志时间和墙上钟对不上" */
+export function fmtLocalDateTime(ms: number): string {
+  const date = new Date(ms);
+  return (
+    date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate()) + " " +
+    pad(date.getHours()) + ":" + pad(date.getMinutes()) + ":" + pad(date.getSeconds()) +
+    "（本地时间）"
+  );
 }
 
 export function fmtDuration(seconds: number): string {

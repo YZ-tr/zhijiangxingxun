@@ -1,0 +1,131 @@
+{
+ "primary": {
+  "provider": "ARCO-ERA5 (Google Cloud public bucket), Zarr v2 over HTTPS",
+  "endpoint": "https://storage.googleapis.com/gcp-public-data-arco-era5/ar/full_37-1h-0p25deg-chunk-1.zarr-v3",
+  "bucket": "gs://gcp-public-data-arco-era5/ar/full_37-1h-0p25deg-chunk-1.zarr-v3",
+  "access": "免账号；HTTPS 逐块 GET（zarr chunk key {var}/{time_index}.0.0），numcodecs.Blosc 解码",
+  "variables": {
+   "total_cloud_cover": "0~1（ERA5 原生）",
+   "low_cloud_cover": "0~1",
+   "total_column_water_vapour": "kg/m²",
+   "total_precipitation": "m（该小时累计）×1000 → mm",
+   "2m_temperature": "K − 273.15 → °C",
+   "2m_dewpoint_temperature": "K − 273.15 → °C",
+   "relative_humidity": "由 t2m/d2m 用 Magnus 公式计算"
+  },
+  "grid": "0.25° 原生网格（lat 90→−90 递减，lon 0→359.75）；每站取最近格点",
+  "grid_points": {
+   "1": {
+    "lat": 25.5,
+    "lon": 356.5,
+    "i": 258,
+    "j": 1426
+   },
+   "2": {
+    "lat": -2.5,
+    "lon": 30.5,
+    "i": 370,
+    "j": 122
+   },
+   "3": {
+    "lat": -24.75,
+    "lon": 46.25,
+    "i": 459,
+    "j": 185
+   },
+   "4": {
+    "lat": 57.5,
+    "lon": 75.5,
+    "i": 130,
+    "j": 302
+   },
+   "5": {
+    "lat": 40.25,
+    "lon": 97.5,
+    "i": 199,
+    "j": 390
+   },
+   "6": {
+    "lat": 26.75,
+    "lon": 109.75,
+    "i": 253,
+    "j": 439
+   },
+   "7": {
+    "lat": -5.0,
+    "lon": 138.5,
+    "i": 380,
+    "j": 554
+   },
+   "8": {
+    "lat": -55.25,
+    "lon": 290.5,
+    "i": 581,
+    "j": 1162
+   },
+   "9": {
+    "lat": 52.75,
+    "lon": 249.25,
+    "i": 149,
+    "j": 997
+   },
+   "10": {
+    "lat": 51.0,
+    "lon": 358.5,
+    "i": 156,
+    "j": 1434
+   }
+  },
+  "period_utc": [
+   "2026-07-31 00:00:00",
+   "2026-08-06 23:59:59"
+  ],
+  "chunks": 1008,
+  "downloaded_at_utc": "2026-12-07 13:30:02"
+ },
+ "attempts": [
+  {
+   "source": "ARCO-ERA5 (a)",
+   "status": "used",
+   "detail": "1008 个分块全部下载并解码成功"
+  },
+  {
+   "source": "Copernicus CDS (b)",
+   "status": "unused",
+   "detail": "本机无 cdsapi/API key"
+  },
+  {
+   "source": "NASA POWER (c)",
+   "status": "crosscheck_only",
+   "detail": "无低云与整层水汽"
+  }
+ ],
+ "crosscheck_openmeteo": {
+  "provider": "Open-Meteo ERA5 archive (models=era5), 同 0.25° 格点",
+  "n_station_hours": 1680,
+  "tcc": {
+   "mean_abs": 0.002,
+   "max_abs": 0.005
+  },
+  "lcc": {
+   "mean_abs": 0.0013,
+   "max_abs": 0.005
+  },
+  "t2m_c": {
+   "mean_abs": 0.5375,
+   "max_abs": 3.02
+  },
+  "tcwv": {
+   "mean_abs": 0.0252,
+   "max_abs": 0.05
+  },
+  "tp_mm": {
+   "mean_abs": 0.0048,
+   "max_abs": 0.05
+  },
+  "tcc_threshold_flips": 5,
+  "tp_positive_hours_arco": 343,
+  "tp_positive_hours_openmeteo": 173,
+  "note": "ARCO 的 tp 有 0.01 mm 量化；Open-Meteo 把 <0.005 mm 舍入为 0，故 tp>0 的小时数偏少。"
+ }
+}

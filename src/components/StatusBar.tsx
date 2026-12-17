@@ -8,6 +8,7 @@ const ALGORITHM_LABEL: Record<string, string> = {
   balanced: "均衡",
   coverage: "覆盖优先",
   priority: "优先级优先",
+  aggressive: "激进",
 };
 
 /** 底部状态栏：计算进度 / 告警中心 / 日志开关 */

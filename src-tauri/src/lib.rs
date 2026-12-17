@@ -12,6 +12,7 @@ pub fn run() {
         .manage(CalcState::default())
         .invoke_handler(tauri::generate_handler![
             calc::probe_environment,
+            calc::probe_earth_model,
             calc::start_real_calculation,
             calc::start_mock_calculation,
             calc::demo_progress,

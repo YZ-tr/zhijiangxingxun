@@ -1,0 +1,28 @@
+{
+ "provider": "Open-Meteo ERA5 archive (models=era5), 同 0.25° 格点",
+ "n_station_hours": 1680,
+ "tcc": {
+  "mean_abs": 0.002,
+  "max_abs": 0.005
+ },
+ "lcc": {
+  "mean_abs": 0.0013,
+  "max_abs": 0.005
+ },
+ "t2m_c": {
+  "mean_abs": 0.5375,
+  "max_abs": 3.02
+ },
+ "tcwv": {
+  "mean_abs": 0.0252,
+  "max_abs": 0.05
+ },
+ "tp_mm": {
+  "mean_abs": 0.0048,
+  "max_abs": 0.05
+ },
+ "tcc_threshold_flips": 5,
+ "tp_positive_hours_arco": 343,
+ "tp_positive_hours_openmeteo": 173,
+ "note": "ARCO 的 tp 有 0.01 mm 量化；Open-Meteo 把 <0.005 mm 舍入为 0，故 tp>0 的小时数偏少。"
+}

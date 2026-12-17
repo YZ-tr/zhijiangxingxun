@@ -108,6 +108,8 @@ pub struct RealCalcOptions {
     pub algorithm: Option<String>,
     pub jobs: Option<i64>,
     pub illum: Option<bool>,
+    /// 地球动力学模型开关（EOP/固体潮/阻力/光压/三体）；模型包接口预留
+    pub earth_dynamics: Option<bool>,
 }
 
 /// Python 引擎的 stdout 协议
@@ -204,6 +206,63 @@ pub fn probe_environment(app: AppHandle) -> EnvironmentInfo {
     }
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EarthModelStatus {
+    pub available: bool,
+    pub detail: String,
+    pub path: Option<String>,
+}
+
+/// 探测地球动力学模型包：EOP、EGM2008、NRLMSISE/JB2008、DE440、DEM。
+/// 不加载模型，只检查目录与关键文件，供 UI 决定开关是否可用。
+#[tauri::command]
+pub fn probe_earth_model(app: AppHandle, path: Option<String>) -> EarthModelStatus {
+    let bundled = sidecar::engine_script(&app)
+        .and_then(|script| script.parent().map(|parent| parent.join("earth_dynamics")))
+        .or_else(|| {
+            app.path()
+                .resource_dir()
+                .ok()
+                .map(|dir| dir.join("sidecar/earth_dynamics"))
+        });
+    let raw = path
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| std::env::var("DSH_EARTH_MODEL_DIR").ok())
+        .or_else(|| bundled.as_ref().map(|value| value.to_string_lossy().to_string()))
+        .unwrap_or_else(|| "earth_dynamics".to_string());
+    let dir = PathBuf::from(&raw);
+    if !dir.is_dir() {
+        return EarthModelStatus {
+            available: false,
+            detail: format!("环境约束包目录不存在：{}", raw),
+            path: Some(raw),
+        };
+    }
+    let mut missing = Vec::new();
+    for (label, rel) in [
+        ("窗口表", "env/windows_env_min1.csv"),
+        ("排程表", "env/schedule_env.csv"),
+        ("方案 JSON", "env/方案_env.json"),
+        ("EOP", "env/data/finals2000A.all"),
+        ("月球星历", "de421.bsp"),
+        ("环境算法", "env/envlib/__init__.py"),
+    ] {
+        if !dir.join(rel).exists() {
+            missing.push(label);
+        }
+    }
+    EarthModelStatus {
+        available: missing.is_empty(),
+        detail: if missing.is_empty() {
+            format!("内置环境约束包就绪：{}", raw)
+        } else {
+            format!("缺少：{}", missing.join("、"))
+        },
+        path: Some(raw),
+    }
+}
+
 /// 需求 3·任务 2：拉起 Python 引擎并逐行读取 stdout
 #[tauri::command]
 pub fn start_real_calculation(
@@ -289,6 +348,9 @@ pub fn start_real_calculation(
     }
     if options.illum == Some(false) {
         command.arg("--no-illum");
+    }
+    if options.earth_dynamics == Some(true) {
+        command.arg("--earth-dynamics");
     }
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
 

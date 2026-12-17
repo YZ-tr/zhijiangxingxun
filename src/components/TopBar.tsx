@@ -58,6 +58,11 @@ export function TopBar() {
     const endMs = effectiveEndMs(clamped.startUtc, clamped.horizonHours);
     const imported = [files.tle?.path, files.stations?.path].filter(Boolean).length;
 
+    if (options.earthDynamics && !store.earthModel.available) {
+      store.pushAlert("warn", "地球动力学模型包未就绪：请先在「高级约束」中检测模型包，或关闭该约束。");
+      return;
+    }
+
     store.pushLog(
       "info",
       (imported > 0
@@ -65,7 +70,8 @@ export function TopBar() {
         : "未导入自定义 TLE / 站址，使用随引擎分发的 final-codes 数据") +
         "；网格 " + options.stepSeconds + " s，" +
         (options.maxSats > 0 ? "目标上限 " + options.maxSats : "全部目标") +
-        (options.illum ? "，含光照约束" : "，不含光照约束"),
+        (options.illum ? "，含光照约束" : "，不含光照约束") +
+        (options.earthDynamics ? "，含地球动力学约束" : ""),
       "engine",
     );
 
@@ -86,11 +92,17 @@ export function TopBar() {
       maxObsSeconds: useStore.getState().constraints.maxDwellS,
       algorithm: options.algorithm,
       illum: options.illum,
+      earthDynamics: options.earthDynamics ?? false,
       jobs: 0,
     });
   };
 
   const handleExport = () => {
+    const store = useStore.getState();
+    const options = task.calcOptions;
+    if (options.earthDynamics && !store.earthModel.available) {
+      store.pushAlert("warn", "地球动力学模型包未就绪，导出的是普通传播结果；请复核后再提交。");
+    }
     setExportError(null);
     exportSubmission(task.id)
       .then(setReport)

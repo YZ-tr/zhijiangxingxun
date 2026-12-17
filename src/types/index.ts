@@ -95,16 +95,20 @@ export interface RealCalcOptions {
   algorithm?: PlanAlgorithm;
   jobs?: number | null;
   illum?: boolean | null;
+  /** 地球动力学模型开关（EOP/固体潮/阻力/光压/三体）；后端模型包接口预留 */
+  earthDynamics?: boolean | null;
 }
 
 /** 计算规模（高级约束抽屉里可调） */
-/** 三种排程策略 */
-export type PlanAlgorithm = "coverage" | "priority" | "balanced";
+/** 四种排程策略（coverage 覆盖率优先 / priority 优先级优先 / balanced 均衡 / aggressive 激进） */
+export type PlanAlgorithm = "coverage" | "priority" | "balanced" | "aggressive";
 
 export interface CalcOptions {
   stepSeconds: number;
   maxSats: number;
   illum: boolean;
+  /** 地球动力学模型开关（EOP/固体潮/阻力/光压/三体） */
+  earthDynamics?: boolean;
   /** 排程策略（coverage 覆盖率优先 / priority 优先级优先 / balanced 均衡） */
   algorithm: PlanAlgorithm;
 }
@@ -286,6 +290,10 @@ export type SceneFrame = "ecef" | "eci";
 export interface SceneLayers {
   orbit: boolean;
   subpoint: boolean;
+  /** 云层贴图占位：public/earth/clouds.png，替换该文件即可接入真实云图 */
+  clouds: boolean;
+  /** 云层透明度 0–1 */
+  cloudOpacity: number;
 }
 
 export type CalcSource = "idle" | "mock" | "sidecar" | "demo";
@@ -320,6 +328,13 @@ export interface EnvironmentInfo {
   sidecarPath: string | null;
   platform: string;
   tauri: boolean;
+}
+
+/** 地球动力学模型包探测结果（EOP/EGM2008/大气/星历/DEM） */
+export interface EarthModelStatus {
+  available: boolean;
+  detail: string;
+  path: string | null;
 }
 
 /** 派生的窗口详情（仰角曲线 / 得分构成），由已加载的单行按需计算，不额外拉全量 */
